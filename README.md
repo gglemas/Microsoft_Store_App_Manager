@@ -111,18 +111,67 @@ Microsoft_Store_App_Manager.cmd -Update
 ---
 
 <details>
-<summary>🇹🇷 Türkçe Tanıtım</summary>
+<summary>🇹🇷 Türkçe Tanıtım (Detaylı Anlatım)</summary>
 
 ### Microsoft Store App Manager (v2.3.3)
 
-**Microsoft Store App Manager**, Microsoft Store uygulamalarının `.appx` / `.msix` / `.appxbundle` / `.msixbundle` paketlerini ve bağımlılıklarını doğrudan indirme, bilgisayardaki kurulu Mağaza uygulamalarını sürüm karşılaştırmasıyla güncelleme/kaldırma ve Winget paketlerini gerçek zamanlı indirme telemetrisiyle yönetme imkânı sunan **tek dosyalık** taşınabilir bir WPF + CLI aracıdır.
+**Microsoft Store App Manager**, Microsoft Store uygulamalarının `.appx` / `.msix` / `.appxbundle` / `.msixbundle` kurulum paketlerini ve bağımlılıklarını (Mağaza uygulamasını açmaya gerek kalmadan) doğrudan indirmenizi, bilgisayarda kurulu UWP/MSIX uygulamalarını Mağaza sürümleriyle karşılaştırıp tek veya toplu olarak güncellemenizi/kaldırmanızı, Winget paketlerini gerçek zamanlı indirme telemetrisiyle yönetmenizi ve komut satırından otomatik işlemler çalıştırmanızı sağlayan — harici hiçbir bağımlılığı olmayan **tek dosyalık** taşınabilir bir PowerShell 5.1+ / WPF aracıdır.
 
-- **Paket Getir:** 293 popüler uygulamalık dahili katalog, ürün adı / ID (`9N...`, `XP...`) / PFN veya Mağaza linkiyle arama, katı mimari filtresi (`x64`, `x86`, `ARM64`, `ARM`) ve bağımlılık gruplama.
-- **Program Listesi & Winget:** Liste ve 3×3 Izgara (Kart) görünümü, kalıcı checkbox seçimleri, 4 farklı yükleme animasyonu, gerçek zamanlı indirme hızı/ETA/aşama takibi.
-- **Kişiselleştirme & Otomatik Güncelleme:** Türkçe/İngilizce canlı dil desteği, 15 yerleşik tema, özelleştirilebilir yazı tipi ve açılışta GitHub üzerinden tek tıkla kendini güncelleme (`v2.3.3` ve sonrası).
+---
+
+#### Genel Bakış
+
+- **Tek Dosyalık Taşınabilir Hibrit Betik:** Kurulum gerektirmez; çift tıklandığında otomatik UAC yönetici yükseltmesiyle WPF arayüzünü başlatır, komut satırı parametreleriyle doğrudan konsol modunda çalışır.
+- **Microsoft Store Paket Getirici (Get Packages):**
+  - **293 popüler uygulamalık** dahili hızlı erişim kataloğundan arama yapabilir veya doğrudan Microsoft Store linki (`apps.microsoft.com`), Ürün ID (`9N...` / `XP...`) ya da `PackageFamilyName` yapıştırabilirsiniz.
+  - Mimari (`x64`, `x86`, `ARM64`, `ARM`, `neutral`) ve kanal (`Retail`, `RP`, `WIS`, `WIF`) seçimine göre katı filtreleme yapar; eşleşmeyen dosyalarda sessizce başka mimariye düşmez.
+  - En güncel bundle ve mimariye özel tekil paketleri bağımsız değerlendirip en üstte `LATEST` olarak sıralar; bağımlılıkları otomatik gruplar, eski sürümleri daraltılabilir bölümde sunar ve yerel `.appx`/`.msix` dosyalarını da listeye eklemenizi sağlar.
+- **Kurulu Uygulamalar Yöneticisi (Installed Apps):**
+  - Tüm kullanıcılar (`All Users`) veya geçerli kullanıcı (`Current User`) için kurulu Store uygulamalarını tarar; isteğe bağlı olarak Windows sistem ve Framework paketlerini (`VCLibs`, `WinAppRuntime` vb.) de listeler.
+  - Kurulu sürüm ile Mağaza sürümünü paralel olarak karşılaştırır (403 hız sınırı devre kesicisi ve 2 dakika sonra otomatik yeniden deneme korumasıyla); tekli veya toplu güncelleme ve kaldırma yapar.
+  - Liste ve duyarlı **3×3 Izgara (Kart)** görünümü arasında anlık geçiş sunar, seçili kutucukları `%APPDATA%\StoreAppManager\settings.json` içinde kalıcı olarak hatırlar ve CSV/JSON dışa aktarma, uygulama gizleme, Store sayfası/kurulum klasörü açma gibi sağ tık araçları içerir.
+- **Winget Yöneticisi:**
+  - Kaynaklara göre (`winget`, `msstore`, tümü) kurulu Winget paketlerini ve bekleyen güncellemeleri listeler.
+  - Yükseltme sırasında gerçek indirme yüzdesi, indirilen/toplam boyut (MB), anlık hız (MB/sn), tahmini kalan süre (ETA) ve aşama takibi (`İndiriliyor → Doğrulanıyor → Kuruluyor → Tamamlandı`) sunar; toplu işlem bitince listeyi 2 saniye sonra otomatik yeniler.
+  - Liste ve Kart görünümlerini destekler; sağ tık menüsüyle tekli yükseltme, kaldırma, paket bilgisi görüntüleme, yükseltme komutunu kopyalama ve güncelleme gizleme işlemlerini sağlar.
+- **İndirilenler & Geçmiş:**
+  - İndirme kuyruğundaki hız, ETA ve ilerlemeyi kartlar üzerinden takip etmenizi, indirilen paketleri doğrudan kurmanızı, `.part` artıklarını temizlemenizi ve tek tıkla **Temizle** butonuyla indirme klasöründeki tüm paket/artık dosyaları kaldırmanızı sağlar.
+  - Yapılan tüm kurulum, güncelleme ve indirme işlemlerini aranabilir ve dışa aktarılabilir geçmiş/oturum kaydı sekmesinde saklar.
+- **Kişiselleştirme & Kendini Güncelleme (Self-Update):**
+  - **Canlı Dil Desteği:** Türkçe / İngilizce arasında arayüz ve durum mesajları anında çevrilir.
+  - **15 Yerleşik Tema:** `Dark`, `Light`, `iTunes`, `Intel`, `Dracula`, `Nord`, `Solarized Dark`, `Solarized Light`, `Monokai`, `Synthwave`, `Cyberpunk`, `Gruvbox`, `Tokyo Night`, `Catppuccin`, `GitHub Dark`.
+  - **Görsel Özelleştirme:** Yazı tipi, yazı boyutu, metin renk tonu, arka plan efekti (`Yok`, `Dalga`, `Izgara`) ve **4 yükleme animasyonu** (`Dönen çark`, `Nokta`, `İlerleme çubuğu`, `Yok`).
+  - **Otomatik Güncelleme Denetimi:** Açılışta arka planda GitHub Releases üzerinden yeni sürümü denetler; onay verdiğinizde yeni sürümü indirip doğrular, mevcut `.cmd` dosyasını günceller ve uygulamayı yeniden başlatır.
+
+---
+
+#### Hızlı Başlangıç
+
+1. [**En Güncel Sürümden (v2.3.3)**](https://github.com/gglemas/Microsoft_Store_App_Manager/releases/latest) `Microsoft_Store_App_Manager.cmd` dosyasını indirin.
+2. Dosyaya çift tıklayın ve UAC yönetici onayını verin.
+
+> [!NOTE]
+> Otomatik güncelleme (self-update) özelliği **v2.3.3** sürümünden itibaren sorunsuz çalışmaktadır. `v2.3.2` ve önceki sürümlerde otomatik güncelleme desteklenmediği için bu sürümün bir kez elle indirilmesi gerekir.
+
+#### CLI / Konsol Modu Kullanımı
+
+Arayüz açılmadan doğrudan komut satırından da çalıştırabilirsiniz:
+
+```bat
+Microsoft_Store_App_Manager.cmd -NoGUI
+Microsoft_Store_App_Manager.cmd -List
+Microsoft_Store_App_Manager.cmd -Fetch SpotifyAB.SpotifyMusic -Arch x64 -Ring Retail -Download
+Microsoft_Store_App_Manager.cmd -Fetch 9NKSQGP7F2NH -Arch x64 -Download -Install
+Microsoft_Store_App_Manager.cmd -Update
+```
+
+---
 
 #### Geliştiriciler
-- **[gglemas](https://github.com/gglemas)** — Kurucu & Baş Geliştirici
-- **Antigravity (Google DeepMind) · Gemini 4** — Yapay Zekâ Yardımcı Geliştirici
+
+| Geliştirici | Görev |
+|---|---|
+| **[gglemas](https://github.com/gglemas)** | Kurucu & Baş Geliştirici — Mimari, temel Store/Winget motoru, WPF tasarımı, sürüm yönetimi |
+| **Antigravity (Google DeepMind) · Gemini 4** | Yapay Zekâ Yardımcı Geliştirici — Yeni özellik geliştirme, arayüz/UX iyileştirmeleri, hata düzeltmeleri, self-update ve dokümantasyon |
 
 </details>
