@@ -1,14 +1,13 @@
 @echo off & goto :_cmd_
 # CMD blogu PS tarafindan bu satir comment olarak gorulur
 :_cmd_
-@set "MSAM_ARGS=%*" & @set "CM=0"
+@set "MSAM_ARGS=%*" & @set "CM=0" & @set "MSAM_SCRIPT=%~f0"
 @echo "%*"|findstr /i /c:"-List" /c:"-Update" /c:"-NoGUI" /c:"-Download" /c:"-Install" >nul 2>&1 && @set "CM=1"
 @fltmc >nul 2>&1 || @net session >nul 2>&1 || @goto :needadmin
 @if "%CM%"=="1" (powershell -NoProfile -ExecutionPolicy Bypass -Command "$PSScriptRoot='%~dp0';$PSScriptRoot=$PSScriptRoot.TrimEnd('/\');$f='%~f0';$t=[IO.File]::ReadAllText($f,[Text.Encoding]::UTF8);$i=$t.IndexOf([char]10+'#>');$t=$t.Substring($t.IndexOf([char]10,$i+1)+1);Invoke-Expression $t") else (@start "" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$PSScriptRoot='%~dp0';$PSScriptRoot=$PSScriptRoot.TrimEnd('/\');$f='%~f0';$t=[IO.File]::ReadAllText($f,[Text.Encoding]::UTF8);$i=$t.IndexOf([char]10+'#>');$t=$t.Substring($t.IndexOf([char]10,$i+1)+1);Invoke-Expression $t")
 @goto :eof
 :needadmin
-@echo Yonetici hakki gerekiyor, UAC onayi isteniyor...
-@powershell -NoProfile -Command "try { if ('%CM%' -eq '1') { Start-Process cmd -ArgumentList '/k \"%~f0\" %*' -Verb RunAs -ErrorAction Stop } else { Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs -ErrorAction Stop } } catch { exit 1 }"
+@if "%CM%"=="1" (powershell -NoProfile -Command "try { Start-Process cmd -ArgumentList '/k \"%~f0\" %*' -Verb RunAs -ErrorAction Stop } catch { exit 1 }") else (powershell -NoProfile -Command "try { Start-Process cmd -ArgumentList '/c \"%~f0\" %*' -Verb RunAs -ErrorAction Stop } catch { exit 1 }")
 @if errorlevel 1 (@echo UAC reddedildi veya yukseltme basarisiz. & pause)
 @goto :eof
 :_ps_
@@ -52,6 +51,21 @@ while ($_i -lt $_rawArgs.Count) {
     $_i++
 }
 $env:MSAM_ARGS = $null  # temizle
+$script:AppVersion = '2.4.6'
+
+# ── Kendi dosya yolu (self-update için) / Own script path for self-update ──
+$script:ScriptPath = $env:MSAM_SCRIPT
+if (-not $script:ScriptPath -or -not (Test-Path -LiteralPath $script:ScriptPath)) {
+    $cand = Join-Path $PSScriptRoot 'Microsoft_Store_App_Manager.cmd'
+    $script:ScriptPath = if (Test-Path -LiteralPath $cand) { $cand } else { $null }
+}
+$env:MSAM_SCRIPT = $null
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+# .NET varsayılanı host başına 2 bağlantıdır — paralel tarama/indirme runspace'leri
+# birbirini boğar ve iptal sonrası çakışmada timeout->N/A zincirine yol açar.
+# / .NET default is 2 connections per host — parallel scan/download runspaces
+# choke each other; after cancel the overlap causes timeout->N/A cascades.
+[System.Net.ServicePointManager]::DefaultConnectionLimit = 64
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # KONSOL MODU — GUI açılmadan çalışır
@@ -93,8 +107,8 @@ if ($script:ConsoleMode) {
         if ($isPfn) {
             $reqType = 'PackageFamilyName'; $reqUrl = $Identifier
         } elseif ($isUrl) {
-            $m = [regex]::Match($Identifier, '/detail/([A-Z0-9]{9,})', 'IgnoreCase')
-            if ($m.Success) { $reqType = 'ProductId'; $reqUrl = $m.Groups[1].Value }
+            $m = [regex]::Match($Identifier, '(?:/(?:store/)?(?:detail|apps|p|productId)/(?:[^/?#]+/)?|[?&]productId=)(?=[A-Z0-9]*\d)([A-Z0-9]{12,14})(?:[/?#&]|$)', 'IgnoreCase')
+            if ($m.Success) { $reqType = 'ProductId'; $reqUrl = $m.Groups[1].Value.ToUpperInvariant() }
             else             { $reqType = 'url';       $reqUrl = $Identifier }
         } else {
             $reqType = 'ProductId'; $reqUrl = $Identifier
@@ -130,7 +144,7 @@ if ($script:ConsoleMode) {
                 $results += [PSCustomObject]@{
                     FileName = $fn; Url = $url; Version = $v
                     VerStr = $parts[1]; Arch = $parts[2].ToLowerInvariant()
-                    IsBundle = $isBundle; IsDep = ($expectedBase -and $parts[0] -ne $expectedBase)
+                    IsBundle = $isBundle; IsDep = $false
                 }
             } catch {}
         }
@@ -138,9 +152,20 @@ if ($script:ConsoleMode) {
         # v5 anchor: iç paket versiyonuyla eşleşen en yüksek bundle
         $bundles = @($results | Where-Object { $_.IsBundle })
         $inners  = @($results | Where-Object { -not $_.IsBundle })
-        $archFiltered = @($inners | Where-Object { $_.FileName -match $archPat })
-        if (-not $archFiltered) { $archFiltered = @($inners | Where-Object { $_.FileName -match $neutralPat }) }
-        if (-not $archFiltered) { $archFiltered = $inners }
+        # Mimari uyumluluğu: adında mimari token'ı olmayan dosyalar her mimariye uyar;
+        # token'ı olanlar yalnızca seçili mimari veya _neutral ise dahil edilir.
+        # Diğer mimarilere sessizce düşmek yerine eşleşme yoksa anchor null kalır
+        # ve çağıran "paket bulunamadı" döner.
+        # / Arch compatibility: files without an arch token match any arch; tokenized
+        #   files only count for the selected arch or _neutral. No silent fallback to
+        #   other arches — anchor stays null and callers report "not found".
+        $archTokenPat = '_(?:x64|x86|arm64|arm|neutral)(?=[_.])'
+        $isArchOk = {
+            $fn = [string]$_.FileName
+            ($fn -notmatch $archTokenPat) -or ($fn -match $archPat) -or ($fn -match $neutralPat)
+        }
+        $archBundles  = @($bundles  | Where-Object $isArchOk)
+        $archFiltered = @($inners  | Where-Object $isArchOk)
 
         # ─────────────────────────────────────────────────────────────────────
         # Legacy yıl-bazlı schema filtresi (BingWeather, BingNews vs. için)
@@ -167,21 +192,22 @@ if ($script:ConsoleMode) {
             $legacy = @($Pool | Where-Object { $_.Version.Major -ge 2000 })
             if ($modern.Count -eq 0) { return $legacy }
             if ($legacy.Count -eq 0) { return $modern }
-            if ($modern.Count -gt $legacy.Count) { return $modern }
-            if ($legacy.Count -gt $modern.Count) { return $legacy }
-            # Eşit sayıda — legacy'nin en yüksek major'una bak
+            $modernMsix = @($modern | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+            $legacyMsix = @($legacy | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+            if ($modernMsix -and -not $legacyMsix) { return $modern }
+            if ($legacyMsix -and -not $modernMsix) { return $legacy }
+            $modernBundle = @($modern | Where-Object { $_.IsBundle }).Count -gt 0
+            $legacyBundle = @($legacy | Where-Object { $_.IsBundle }).Count -gt 0
+            if ($modernBundle -and -not $legacyBundle) { return $modern }
+            if ($legacyBundle -and -not $modernBundle) { return $legacy }
             $legacyTopMajor = ($legacy | Sort-Object Version -Descending | Select-Object -First 1).Version.Major
             if ($legacyTopMajor -ge 2024) { return $legacy }
             return $modern
         }
 
         $anchorVer = $null
-        if ($bundles) {
-            # [Version] karşılaştırması için string set kullan
-            $innerVerStrs = @($inners | ForEach-Object { $_.VerStr }) | Select-Object -Unique
-            $matched   = @($bundles | Where-Object { $innerVerStrs -contains $_.VerStr })
-            $pool      = if ($matched) { $matched } else { $bundles }
-            $pool      = @(Select-ActiveSchema -Pool $pool)
+        if ($archBundles) {
+            $pool      = @(Select-ActiveSchema -Pool $archBundles)
             $anchorVer = ($pool | Sort-Object Version -Descending | Select-Object -First 1).Version
         } elseif ($archFiltered) {
             $pool      = @(Select-ActiveSchema -Pool $archFiltered)
@@ -428,7 +454,7 @@ if ($script:ConsoleMode) {
             }
         }
 
-        Write-Host "`n" + ("─" * 60) -ForegroundColor DarkGray
+        Write-Host ("`n" + ("─" * 60)) -ForegroundColor DarkGray
         Write-Host "Tamamlandi: $success basarili, $failed basarisiz." -ForegroundColor Cyan
         return
     }
@@ -561,7 +587,7 @@ if ($script:ConsoleMode) {
     # -NoGUI tek başına: yardım göster
     if ($NoGUI) {
         Write-Host @"
-Microsoft Store App Manager 2.3.2 - Konsol Modu
+Microsoft Store App Manager 2.4.6 - Konsol Modu
 ================================================
 
 KULLANIM:
@@ -621,7 +647,7 @@ ORNEKLER:
 # ═══════════════════════════════════════════════════════════════════════════════
 <#
 .SYNOPSIS
-    Microsoft Store App Manager 2.3.2 - WPF + CLI Edition
+    Microsoft Store App Manager 2.4.6 - WPF + CLI Edition
 
 .DESCRIPTION
     [TR]
@@ -742,7 +768,7 @@ ORNEKLER:
     .\Microsoft_Store_App_Manager.cmd -NoGUI
 
 .NOTES
-    Version      : 2.3.2
+    Version      : 2.4.6
     Runtime      : PowerShell 5.1+
     UI Framework : WPF (Windows Presentation Foundation) / XAML
     Launch       : CMD/PowerShell hybrid — cift tikla veya Yonetici olarak calistir
@@ -868,8 +894,99 @@ Register-EngineEvent PowerShell.Exiting -Action $script:OnExitScript | Out-Null
 
 # ── Ayarlar / Settings ──────────────────────────────────────────────
 $script:Lang = 'EN'
+$script:LangManual = $false
+$script:LangCodes = @('EN','DE','ES','FR','IT','NL','RU','TR','UK')
 $script:SettingsFile = Join-Path $env:APPDATA 'StoreAppManager\settings.json'
 $script:SettingsLogFile = Join-Path $env:LOCALAPPDATA 'StoreAppManager\settings.log'
+
+function Get-SystemUiLang {
+    $map = @{ 'de'='DE'; 'en'='EN'; 'es'='ES'; 'fr'='FR'; 'it'='IT'; 'nl'='NL'; 'ru'='RU'; 'tr'='TR'; 'uk'='UK' }
+    try {
+        foreach ($c in @([System.Globalization.CultureInfo]::CurrentUICulture, [System.Globalization.CultureInfo]::InstalledUICulture, [System.Globalization.CultureInfo]::CurrentCulture)) {
+            if ($null -eq $c) { continue }
+            $two = ([string]$c.TwoLetterISOLanguageName).ToLowerInvariant()
+            if ($map.ContainsKey($two)) { return $map[$two] }
+            $nm = ([string]$c.Name).ToLowerInvariant()
+            foreach ($p in @('de','en','es','fr','it','nl','ru','tr','uk')) {
+                if ($nm -eq $p -or $nm -like "$p-*") { return $map[$p] }
+            }
+        }
+    } catch {}
+    return 'EN'
+}
+
+function Resolve-AppLanguage {
+    param($Settings)
+    $saved = ''; $manual = $false
+    try {
+        if ($Settings) {
+            if ($Settings -is [System.Collections.IDictionary]) {
+                if ($Settings.Contains('Lang')) { $saved = [string]$Settings['Lang'] }
+                if ($Settings.Contains('LangManual')) { $manual = [bool]$Settings['LangManual'] }
+            } else {
+                if ($Settings.PSObject.Properties['Lang']) { $saved = [string]$Settings.Lang }
+                if ($Settings.PSObject.Properties['LangManual']) { $manual = [bool]$Settings.LangManual }
+            }
+        }
+    } catch {}
+    $saved = "$saved".Trim().ToUpperInvariant()
+    if ($manual -and ($script:LangCodes -contains $saved)) { $script:LangManual = $true; return $saved }
+    $script:LangManual = $false
+    return (Get-SystemUiLang)
+}
+
+function Get-LangCulture {
+    switch ($script:Lang) {
+        'TR' { return [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR') }
+        'DE' { return [System.Globalization.CultureInfo]::GetCultureInfo('de-DE') }
+        'ES' { return [System.Globalization.CultureInfo]::GetCultureInfo('es-ES') }
+        'FR' { return [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR') }
+        'IT' { return [System.Globalization.CultureInfo]::GetCultureInfo('it-IT') }
+        'NL' { return [System.Globalization.CultureInfo]::GetCultureInfo('nl-NL') }
+        'RU' { return [System.Globalization.CultureInfo]::GetCultureInfo('ru-RU') }
+        'UK' { return [System.Globalization.CultureInfo]::GetCultureInfo('uk-UA') }
+        default { return [System.Globalization.CultureInfo]::InvariantCulture }
+    }
+}
+
+function Get-SelectedLangCode {
+    param($Combo)
+    if (-not $Combo -or -not $Combo.SelectedItem) { return '' }
+    $tag = ''
+    try { if ($Combo.SelectedItem.Tag) { $tag = [string]$Combo.SelectedItem.Tag } } catch {}
+    if (-not $tag) { try { $tag = [string]$Combo.SelectedItem.Content } catch {} }
+    $tag = "$tag".Trim().ToUpperInvariant()
+    if ($script:LangCodes -contains $tag) { return $tag }
+    return ''
+}
+
+function Sync-LangCombo {
+    if (-not $cmbSettingsLang) { return }
+    $prev = $script:SyncingSettings
+    $script:SyncingSettings = $true
+    try {
+        for ($i = 0; $i -lt $cmbSettingsLang.Items.Count; $i++) {
+            $it = $cmbSettingsLang.Items[$i]
+            $tag = ''
+            try { if ($it.Tag) { $tag = [string]$it.Tag } } catch {}
+            if (-not $tag) { try { $tag = [string]$it.Content } catch {} }
+            if ("$tag".Trim().ToUpperInvariant() -eq $script:Lang) { $cmbSettingsLang.SelectedIndex = $i; break }
+        }
+    } finally { $script:SyncingSettings = $prev }
+}
+
+function Get-NextLang {
+    param([string]$Current)
+    $i = [array]::IndexOf($script:LangCodes, "$Current".ToUpperInvariant())
+    if ($i -lt 0) { return 'EN' }
+    return $script:LangCodes[($i + 1) % $script:LangCodes.Count]
+}
+
+function Get-LangComboIndex {
+    param([string]$Code)
+    $i = [array]::IndexOf($script:LangCodes, "$Code".Trim().ToUpperInvariant())
+    return $(if ($i -ge 0) { $i } else { 0 })
+}
 
 # ── Tema Adları / Canonical Theme Lists ────────────────────────────
 $script:ThemeNames = @('Dark','Light','iTunes','Intel','Dracula','Nord','Solarized Dark','Solarized Light','Monokai','Synthwave','Cyberpunk','Gruvbox','Tokyo Night','Catppuccin','GitHub Dark')
@@ -916,6 +1033,7 @@ function Import-AppSettings {
     $defaults = @{
         DownloadFolder = Join-Path $env:USERPROFILE 'Downloads\StorePackages'
         Lang           = 'EN'
+        LangManual     = $false
         Theme          = 'Dark'
         DefaultArch    = 'x64'
         DefaultRing    = 'Retail'
@@ -927,8 +1045,18 @@ function Import-AppSettings {
         UiFontFamily      = 'Segoe UI'
         UiFontSize        = 'Normal'
         TextColorMode     = 'Default'
+        UpdateChecksEnabled = $true
+        GridViewMode      = $false
+        LoadingAnim       = 'Spinner'
+        GridWindowWidth   = '0'   # Izgara modunda ölçülen pencere genişliği ( DIP )
+        GridWindowHeight  = '0'   # Izgara modunda ölçülen pencere yüksekliği ( DIP )
+        GridWinH1         = '0'   # Installed sekmesi için ölçülen pencere yüksekliği
+        GridWinH2         = '0'   # Winget sekmesi için ölçülen pencere yüksekliği
         WingetIgnoredUpdates = @()   # Guncelleme gizlenen paket ID listesi
         InstalledIgnoredApps = @()   # Installed Apps sekmesinde gizlenen PFN listesi
+        InstalledCheckedPfns = @()   # Installed Apps'te işaretli kalan PFN listesi (kalıcı seçim)
+        WingetSelectedIds    = @()   # Winget'te seçili kalan paket ID listesi (kalıcı seçim)
+        AutoRepairWinget     = $false  # Winget bozuksa onarımı otomatik çalıştır
     }
 
     Write-SettingsLog "Import-AppSettings BAŞLADI. SettingsFile: $script:SettingsFile"
@@ -1033,7 +1161,7 @@ function Save-AppSettings {
         $dlFolder = if ($script:DownloadFolder) { "$($script:DownloadFolder)" } else { Join-Path $env:USERPROFILE 'Downloads\StorePackages' }
 
         # Lang
-        $langVal = if ($script:Lang -in @('EN','TR')) { "$($script:Lang)" } else { 'EN' }
+        $langVal = if ($script:Lang -in $script:LangCodes) { "$($script:Lang)" } else { 'EN' }
 
         # Theme
         $themeVal = if ($script:CurrentTheme -in $script:ThemeNames) { "$($script:CurrentTheme)" } else { 'Dark' }
@@ -1057,6 +1185,22 @@ function Save-AppSettings {
             $ringVal = Get-ComboContentString $cmbRing.SelectedItem
         }
         if ([string]::IsNullOrWhiteSpace($ringVal)) { $ringVal = 'Retail' }
+
+        # UpdateChecksEnabled (varsayılan: açık)
+        $updChkVal = $true
+        if ($script:AppSettings -and $null -ne $script:AppSettings.UpdateChecksEnabled) {
+            $updChkVal = [bool]$script:AppSettings.UpdateChecksEnabled
+        }
+
+        # GridViewMode (Installed/Winget kart görünümü)
+        $gridViewVal = $false
+        if ($null -ne $script:AppsGridView) { $gridViewVal = [bool]$script:AppsGridView }
+        elseif ($script:AppSettings -and $null -ne $script:AppSettings.GridViewMode) { $gridViewVal = [bool]$script:AppSettings.GridViewMode }
+
+        # LoadingAnim (Installed/Winget tarama animasyonu)
+        $animVal = 'Spinner'
+        if ($script:AppSettings -and $script:AppSettings.LoadingAnim) { $animVal = "$($script:AppSettings.LoadingAnim)" }
+        if ($animVal -notin @('Spinner','Dots','Progress','None')) { $animVal = 'Spinner' }
 
         # ForceReinstall
         $forceVal = $false
@@ -1082,6 +1226,12 @@ function Save-AppSettings {
             $showInstPopupVal = [bool]$script:AppSettings.ShowInstallResultPopup
         }
 
+        # AutoRepairWinget
+        $autoRepairVal = $false
+        if ($script:AppSettings -and $null -ne $script:AppSettings.AutoRepairWinget) {
+            $autoRepairVal = [bool]$script:AppSettings.AutoRepairWinget
+        }
+
         # BackgroundOverlay — önce $script:AppSettings'ten, yoksa GUI'den / Preserve saved overlay before GUI fallback
         $overlayVal = $null
         if ($script:AppSettings -and $script:AppSettings.BackgroundOverlay) {
@@ -1099,10 +1249,17 @@ function Save-AppSettings {
         $textToneVal = if ($script:AppSettings -and $script:AppSettings.TextColorMode) { "$($script:AppSettings.TextColorMode)".Trim() } else { 'Default' }
         if ($textToneVal -notin @('Default','HighContrast','SoftWarm','CoolCrisp','AccentTinted')) { $textToneVal = 'Default' }
 
+        # Izgara modu ölçülmüş pencere boyutu (son başarılı 3x3 ölçümü)
+        $gridWWVal = if ($script:AppSettings -and $script:AppSettings.GridWindowWidth)  { "$($script:AppSettings.GridWindowWidth)".Trim()  } else { '0' }
+        $gridWHVal = if ($script:AppSettings -and $script:AppSettings.GridWindowHeight) { "$($script:AppSettings.GridWindowHeight)".Trim() } else { '0' }
+        $gridH1Val = if ($script:AppSettings -and $script:AppSettings.GridWinH1) { "$($script:AppSettings.GridWinH1)".Trim() } else { '0' }
+        $gridH2Val = if ($script:AppSettings -and $script:AppSettings.GridWinH2) { "$($script:AppSettings.GridWinH2)".Trim() } else { '0' }
+
         # Düzgün sıralı bir nesne kur — Order korunsun / Build ordered object
         $obj = [pscustomobject][ordered]@{
             DownloadFolder = $dlFolder
             Lang           = $langVal
+            LangManual     = [bool]$script:LangManual
             Theme          = $themeVal
             DefaultArch    = $archVal
             DefaultRing    = $ringVal
@@ -1110,12 +1267,22 @@ function Save-AppSettings {
             DeleteAfterInstall       = $deleteVal
             AutoInstallAfterDownload = $autoInstallVal
             ShowInstallResultPopup   = $showInstPopupVal
+            AutoRepairWinget         = $autoRepairVal
             BackgroundOverlay = $overlayVal
             UiFontFamily      = $fontFamVal
             UiFontSize        = $fontSizeVal
             TextColorMode     = $textToneVal
+            UpdateChecksEnabled = $updChkVal
+            GridViewMode = $gridViewVal
+            LoadingAnim = $animVal
+            GridWindowWidth  = $gridWWVal
+            GridWindowHeight = $gridWHVal
+            GridWinH1        = $gridH1Val
+            GridWinH2        = $gridH2Val
             WingetIgnoredUpdates = @(if ($script:AppSettings -and $script:AppSettings.WingetIgnoredUpdates) { $script:AppSettings.WingetIgnoredUpdates } else { @() })
             InstalledIgnoredApps = @(if ($script:AppSettings -and $script:AppSettings.InstalledIgnoredApps) { $script:AppSettings.InstalledIgnoredApps } else { @() })
+            InstalledCheckedPfns = @(if ($script:AppSettings -and $script:AppSettings.InstalledCheckedPfns) { $script:AppSettings.InstalledCheckedPfns } else { @() })
+            WingetSelectedIds    = @(if ($script:AppSettings -and $script:AppSettings.WingetSelectedIds) { $script:AppSettings.WingetSelectedIds } else { @() })
         }
 
         $jsonText = $obj | ConvertTo-Json -Depth 5
@@ -1200,7 +1367,7 @@ function Sync-ArchSelection {
 
 # Ayarları yükle / Load settings
 $script:AppSettings = Import-AppSettings
-$script:Lang           = $script:AppSettings.Lang
+$script:Lang        = Resolve-AppLanguage $script:AppSettings
 $script:DownloadFolder = $script:AppSettings.DownloadFolder
 if (-not (Test-Path $script:DownloadFolder)) {
     New-Item -ItemType Directory -Path $script:DownloadFolder -Force | Out-Null
@@ -1260,6 +1427,17 @@ $script:Strings = @{
         FetchHint      = 'Paste an app name, Product ID (9N…), PackageFamilyName or apps.microsoft.com link'
         PhSearchCapsule = 'Package name, Product ID or Store link...'
         LblDepsHdr     = 'Dependencies'
+        PaidWarnTitle        = 'Paid Microsoft Store package ({0})'
+        PaidWarnTitleNoPrice = 'Paid Microsoft Store package'
+        PaidWarnBody         = 'This app is listed as paid in the Microsoft Store. Without a purchased license on your Microsoft account, launching it after install will fail with error 0x803F8001. If a free desktop build exists, install it from the Winget tab or the developer''s website.'
+        PaidWarnTrialNote    = ' (Free trial listing does not license the full package.)'
+        BtnOpenStoreShort    = 'Open Store'
+        PaidDlgTitle         = 'Paid Microsoft Store App'
+        PaidDlgMsgDownload   = '"{0}" appears to be a paid Microsoft Store app{1}. Do you still want to download it?'
+        PaidDlgMsgInstall    = '"{0}" appears to be a paid Microsoft Store app{1}. Do you still want to install it?'
+        PaidDlgDetails       = 'Sideloading a paid MSIX/APPX package does not bypass Microsoft Store licensing. If your account does not own this app, Windows will block launch with error 0x803F8001. Check the Winget tab or the official website if a free desktop installer is available.'
+        StatusCheckingPaid   = 'Checking Microsoft Store price/license...'
+        StatusPaidCancelled  = 'Download cancelled (paid Microsoft Store app).'
         LblDepsSummary = '{0} packages · {1}'
         LblDepsSummary1 = '{0} package · {1}'
         BtnDepsRemoveAll = 'Deselect all'
@@ -1342,6 +1520,25 @@ $script:Strings = @{
         SetDownloads         = 'DOWNLOADS'
         SetInstall           = 'INSTALLATION'
         SetAbout             = 'ABOUT'
+        SetUpdateLabel       = 'UPDATE'
+        SetUpdateCheckBtn    = 'Check'
+        SetUpdateNowBtn      = 'Update'
+        TipCheckAppUpdate    = 'Check GitHub for a newer version'
+        TipUpdateNow         = 'Download and install the latest version'
+        UpdateStatusIdle     = 'Current version: v{0}'
+        UpdateStatusChecking = 'Checking for updates...'
+        UpdateStatusLatest   = 'Up to date — v{0} is the latest version.'
+        UpdateStatusNew      = 'New version available: v{0}'
+        UpdateStatusFailed   = 'Update check failed: {0}'
+        UpdateStatusNoRelease = 'No published release on GitHub yet.'
+        UpdateDownloading    = 'Downloading v{0}...'
+        UpdateStatusReady    = 'v{0} downloaded — restart the app to apply.'
+        UpdateReadyTitle     = 'Update Ready'
+        UpdateReadyMsg       = 'Version {0} was downloaded. Restart the app now to apply it?'
+        UpdateAutoPromptMsg  = 'Version {0} is available. Download and install it now?'
+        UpdateStatusDisabled = 'Update checks are turned off in Settings.'
+        SetUpdateChecksLabel = 'Update Checks'
+        SetUpdateChecksSub   = 'Check GitHub for a new version on startup and ask before downloading'
         SetLangLabel         = 'Language'
         SetLangSub           = 'UI display language'
         SetThemeLabel        = 'Theme'
@@ -1363,6 +1560,16 @@ $script:Strings = @{
         TextToneAccent       = 'Accent Tinted'
         SetWaveLabel         = 'Background Overlay'
         SetWaveSub           = 'Choose subtle background visual effect'
+        SetAnimLabel         = 'Loading Animation'
+        SetAnimSub           = 'Indicator style while Installed / Winget scans run'
+        AnimSpinner          = 'Spinner (rotating)'
+        AnimDots             = 'Dots (bouncing)'
+        AnimProgress         = 'Progress bar'
+        AnimNone             = 'None (text only)'
+        SetViewLabel         = 'Default App View'
+        SetViewSub           = 'List or grid (cards) layout for Installed and Winget tabs'
+        ViewList             = 'List'
+        ViewGrid             = 'Grid (cards)'
         OverlayNone          = 'None'
         OverlayWave          = 'Wave'
         OverlayGrid          = 'Grid'
@@ -1468,6 +1675,8 @@ Check the list for details."
         TipRescan            = 'Re-scan installed apps and refresh Store versions'
         TipUpdateSelected    = 'Update checked apps that have a newer Store version'
         TipUninstallSelected = 'Uninstall checked apps from this PC'
+        TipViewGrid          = 'Switch to grid (card) view'
+        TipViewList          = 'Switch to list view'
         TipExportList        = 'Export installed app list to CSV or JSON file'
         TipSelectAllInst     = 'Check or uncheck all installed apps'
         TipShowSystem        = 'Include Windows system components in the list'
@@ -1478,7 +1687,7 @@ Check the list for details."
         TipRestore           = 'Restore'
         TipClose             = 'Close'
         TipRetryFailed       = 'Retry downloading packages that previously failed'
-        TipLang              = 'Switch between English and Turkish'
+        TipLang              = 'Switch language (click to cycle)'
         TipCmbPackage        = 'Type or select a Package Family Name, Product ID or Store URL'
         TipCmbArch           = 'Select the processor architecture of the package to fetch'
         TipCmbRing           = 'Select the Store release channel (Retail = stable)'
@@ -1505,6 +1714,8 @@ Check the list for details."
         WingetNoPackages     = 'No packages loaded — click Refresh first'
         WingetUpdating       = '[{0}/{1}] Updating...'
         WingetInstalling     = 'Installing...'
+        WingetDownloading    = 'Downloading...'
+        WingetVerifying      = 'Verifying...'
         WingetDone           = 'Done: {0} succeeded'
         WingetDoneFail       = 'Done: {0} succeeded, {1} failed'
         WingetCount          = '{0} / {1} packages ({2} selected)'
@@ -1556,6 +1767,7 @@ Check the list for details."
         WingetAllSources     = 'All'
         WingetEmpty          = 'No Winget packages match the current filter.'
         WingetMissingAction  = 'Go to Settings → Update Winget'
+        WingetUacPrompt      = "Administrator approval (UAC) is required to license winget.`n`nPlease approve the Windows security prompt that appears next."
         TipWingetSource      = 'Filter packages by source (All / winget / msstore)'
         TipWingetMore        = 'More Winget actions'
         TipWingetCancel      = 'Cancel active Winget operation'
@@ -1573,6 +1785,7 @@ Check the list for details."
         BtnDlRefresh         = 'Refresh'
         BtnDlOpenFolder      = 'Open Folder'
         BtnDlCleanPart       = 'Clean .part Files'
+        BtnDlClear           = 'Clear'
         BtnLogCopy           = 'Copy Log'
         BtnLogClear          = 'Clear Log'
         BtnCardInstall       = 'Install'
@@ -1629,6 +1842,18 @@ Check the list for details."
         SetWingetFailManual  = '✘ Please install/update App Installer manually from Microsoft Store.'
         SetWingetInstalling  = '⟳ Download complete, installing package...'
         SetWingetDownloading = 'Downloading'
+        SetWingetRepair      = 'Repair Winget'
+        SetWingetRepairSub   = 'Re-register App Installer and repair user PATH so winget works in CMD and PowerShell'
+        SetWingetRepairBtn   = '⚙ Repair'
+        SetWingetRepairing   = '⟳ Repairing winget...'
+        SetWingetRepairDone  = '✔ Winget repair finished — {0}'
+        SetWingetRepairFail  = '✘ Winget repair failed: {0}'
+        SetWingetRepairStep1 = '⟳ Step 1/3 — re-registering App Installer...'
+        SetWingetRepairStep2 = '⟳ Step 2/3 — repairing user PATH...'
+        SetWingetRepairStep3 = '⟳ Step 3/3 — verifying winget...'
+        SetWingetAutoRepair  = 'Auto-Repair Winget'
+        SetWingetAutoRepairSub = 'Automatically re-register App Installer and fix PATH when winget is broken or missing'
+        TipAutoRepairWinget  = 'Run winget repair automatically on startup when winget is not found or fails'
         BtnOpenDlFolderShort = 'Open'
         BtnOpenSettingsFolder = 'Settings Folder'
         BtnResetSettings     = 'Reset Defaults'
@@ -1654,6 +1879,7 @@ Check the list for details."
         TipRestoreHidden     = 'Unhide all previously hidden apps and Winget updates'
         TipUpdateWinget      = 'Update or install Winget (App Installer)'
         TipCheckWinget       = 'Check currently installed Winget version'
+        TipRepairWinget      = 'Re-register App Installer, fix user PATH and verify winget works in every terminal'
         TipNavFetch          = 'Fetch & download Microsoft Store packages (Ctrl+1)'
         TipNavInstalled      = 'Manage installed Store apps & updates (Ctrl+2)'
         TipNavWinget         = 'Manage Winget packages & updates (Ctrl+3)'
@@ -1676,6 +1902,12 @@ Check the list for details."
         DlCardDeleteTitle    = 'Delete Downloaded File'
         DlCardDeleteMsg      = "Permanently delete '{0}'?"
         DlCardDeleted        = 'Deleted: {0}'
+        TipDlClear           = 'Delete every file in the download folders and clear the list'
+        DlClearTitle         = 'Clear Downloads'
+        DlClearMsg           = 'Permanently delete all {0} file(s) in the download folder(s)? This cannot be undone.'
+        DlCleared            = 'Cleared {0} file(s) from the download folder(s).'
+        DlClearEmpty         = 'No files found in the download folder(s).'
+        DlClearBusy          = 'A download is in progress. Please wait.'
         HistoryClearTitle    = 'Clear History'
         HistoryClearMsg      = 'Clear all history entries? This cannot be undone.'
         HistoryCleared       = 'History cleared.'
@@ -1698,6 +1930,9 @@ Check the list for details."
         StoreOpenFailed       = 'Failed to open Microsoft Store: {0}'
         BrowseAddedMsg        = 'Added {0} file(s): {1} app(s), {2} dependency(ies)'
         FetchFoundMsg         = '{0} package(s) found [arch={1}, ring={2}]'
+        FetchNoArchMsg        = "No packages found for architecture '{0}'. Try x64, ARM64 or another architecture."
+        EasterEggTitle        = 'Surprise! You found the secret.'
+        EasterEggSub          = 'Click anywhere to close'
         DlReadyMsg            = '{0}/{1} file(s) ready -> {2}'
         DlDoneMsg             = '{0}/{1} downloaded -> {2}'
         DlDoneFailMsg         = '{0}/{1} downloaded, {2} failed -> {3}'
@@ -1724,6 +1959,26 @@ Check the list for details."
         DlCompleteFailDlgMsg  = '{0}/{1} package(s) downloaded, {2} failed.'
         DlCompleteFolderInfo  = 'Folder: {0}'
         BtnInstallNow         = 'Install Now'
+        PkgTitleLatest = "App"
+        PkgTitleDep = "Dependencies"
+        PkgTitleOld = "Older versions"
+        SettingsApplied = "Settings applied."
+        RgEmptyResponse = "rg-adguard returned empty response. Check URL/network."
+        RgNoPackages = "rg-adguard found no packages for this URL/ring. Try different ring or verify URL."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "m"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "MB/s"
+        NoFailedRetry = "No failed items to retry."
+        InstallingProgressFmt = "Installing ({0}/{1}): {2} · {3}%"
+        InstallerErrorPrefix = "Installer Error"
+        InstallFailedPrefix = "Install failed"
+        RemovingLegacyFmt = "Removing legacy version: {0}"
+        StoreServicesStoppedMsg = "Some services required by Microsoft Store are stopped:`n`n{0}`n`nStart them automatically before continuing?"
+        RequiresBuildFmt = "Requires build {0} (current: {1})"
+        UnknownErrorHex = "Unknown error ({0})"
+        WingetBatchCancelledSome = "Cancelled. {0} package(s) updated."
+        WingetBatchCancelled = "Update cancelled."
     }
     TR = @{
         AppTitle       = 'Microsoft Store App Manager'
@@ -1763,6 +2018,17 @@ Check the list for details."
         FetchHint      = 'Ad, ürün kimliği (9N…), PackageFamilyName ya da apps.microsoft.com bağlantısı yapıştırın'
         PhSearchCapsule = 'Paket adı, ürün kimliği ya da Store bağlantısı...'
         LblDepsHdr     = 'Bağımlılıklar'
+        PaidWarnTitle        = 'Ücretli Microsoft Store paketi ({0})'
+        PaidWarnTitleNoPrice = 'Ücretli Microsoft Store paketi'
+        PaidWarnBody         = 'Bu uygulama Microsoft Store''da ücretli listeleniyor. Hesabınızda satın alınmış lisans yoksa kurulum sonrası açılışta 0x803F8001 hatası alırsınız. Ücretsiz resmi sürümü varsa Winget sekmesinden veya geliştiricinin sitesinden kurabilirsiniz.'
+        PaidWarnTrialNote    = ' (Ücretsiz deneme sürümü tam paketi lisanslamaz.)'
+        BtnOpenStoreShort    = 'Mağazada Aç'
+        PaidDlgTitle         = 'Ücretli Microsoft Store Uygulaması'
+        PaidDlgMsgDownload   = '"{0}" Microsoft Store''da ücretli görünüyor{1}. Yine de indirmek istiyor musunuz?'
+        PaidDlgMsgInstall    = '"{0}" Microsoft Store''da ücretli görünüyor{1}. Yine de kurmak istiyor musunuz?'
+        PaidDlgDetails       = 'Ücretli bir MSIX/APPX paketini dışarıdan kurmak Microsoft Store lisans kontrolünü kaldırmaz. Hesabınızda bu uygulamanın lisansı yoksa Windows açılışı 0x803F8001 hatasıyla engeller. Ücretsiz masaüstü kurulumu varsa Winget sekmesini veya resmi siteyi kullanabilirsiniz.'
+        StatusCheckingPaid   = 'Microsoft Store fiyat/lisans durumu kontrol ediliyor...'
+        StatusPaidCancelled  = 'İndirme iptal edildi (ücretli Microsoft Store uygulaması).'
         LblDepsSummary = '{0} paket · {1}'
         LblDepsSummary1 = '{0} paket · {1}'
         BtnDepsRemoveAll = 'Tümünü kaldır'
@@ -1845,6 +2111,25 @@ Check the list for details."
         SetDownloads         = 'İNDİRMELER'
         SetInstall           = 'KURULUM'
         SetAbout             = 'HAKKINDA'
+        SetUpdateLabel       = 'GÜNCELLEME'
+        SetUpdateCheckBtn    = 'Denetle'
+        SetUpdateNowBtn      = 'Güncelle'
+        TipCheckAppUpdate    = 'GitHub''da yeni sürüm var mı denetle'
+        TipUpdateNow         = 'En son sürümü indir ve kur'
+        UpdateStatusIdle     = 'Mevcut sürüm: v{0}'
+        UpdateStatusChecking = 'Güncellemeler denetleniyor...'
+        UpdateStatusLatest   = 'Güncel — v{0} en son sürüm.'
+        UpdateStatusNew      = 'Yeni sürüm mevcut: v{0}'
+        UpdateStatusFailed   = 'Güncelleme denetimi başarısız: {0}'
+        UpdateStatusNoRelease = 'GitHub''da henüz yayınlanmış sürüm yok.'
+        UpdateDownloading    = 'v{0} indiriliyor...'
+        UpdateStatusReady    = 'v{0} indirildi — uygulamak için yeniden başlatın.'
+        UpdateReadyTitle     = 'Güncelleme Hazır'
+        UpdateReadyMsg       = '{0} sürümü indirildi. Uygulamak için şimdi yeniden başlatılsın mı?'
+        UpdateAutoPromptMsg  = '{0} sürümü mevcut. Şimdi indirilip kurulsun mu?'
+        UpdateStatusDisabled = 'Güncelleme denetimi Ayarlar''dan kapalı.'
+        SetUpdateChecksLabel = 'Güncelleme Denetimi'
+        SetUpdateChecksSub   = 'Açılışta GitHub''da yeni sürüm ara ve indirmeden önce sor'
         SetLangLabel         = 'Dil'
         SetLangSub           = 'Arayüz dili'
         SetThemeLabel        = 'Tema'
@@ -1866,6 +2151,16 @@ Check the list for details."
         TextToneAccent       = 'Vurgu Tonlu'
         SetWaveLabel         = 'Arka Plan Efekti'
         SetWaveSub           = 'Arka plan görsel efektini seçin'
+        SetAnimLabel         = 'Yükleme Animasyonu'
+        SetAnimSub           = 'Program Listesi / Winget taraması sırasındaki gösterge stili'
+        AnimSpinner          = 'Dönen çark'
+        AnimDots             = 'Nokta (sekme)'
+        AnimProgress         = 'İlerleme çubuğu'
+        AnimNone             = 'Yok (sadece metin)'
+        SetViewLabel         = 'Varsayılan Uygulama Görünümü'
+        SetViewSub           = 'Program Listesi ve Winget sekmeleri için liste veya ızgara (kart) düzeni'
+        ViewList             = 'Liste'
+        ViewGrid             = 'Izgara (kartlar)'
         OverlayNone          = 'Yok'
         OverlayWave          = 'Dalga'
         OverlayGrid          = 'Izgara'
@@ -1908,7 +2203,7 @@ Check the list for details."
         PhUrl                = 'Store URL, Ürün Kimliği veya PackageFamilyName yapıştırın'
         PhInstSearch         = 'Yüklü uygulamalarda filtrele...'
         HistoryEmpty         = 'Henüz geçmiş yok. Kurulan veya indirilen paketler burada görünecek.'
-        DlEmpty              = 'İndirilmiş paket bulunamadı. Uygulama İndir sekmesinden paket getirip indirebilirsiniz.'
+        DlEmpty              = 'İndirilmiş paket bulunamadı. Paket Getir sekmesinden paket getirip indirebilirsiniz.'
         StatusUpdateQueue    = 'Güncelleme {0}/{1}: {2} alınıyor...'
         StatusUpdateQueueDone = 'Güncelleme kuyruğu tamamlandı: {0}/{1} başarıyla güncellendi'
         StatusUpdateQueueFinished = 'Güncelleme kuyruğu bitti.'
@@ -1971,6 +2266,8 @@ Ayrıntılar için listeyi kontrol edin."
         TipRescan            = 'Yüklü uygulamaları yeniden tara ve Mağaza sürümlerini güncelle'
         TipUpdateSelected    = 'Seçili uygulamaları daha yeni Mağaza sürümüyle güncelle'
         TipUninstallSelected = 'Seçili uygulamaları bu bilgisayardan kaldır'
+        TipViewGrid          = 'Izgara (kart) görünümüne geç'
+        TipViewList          = 'Liste görünümüne geç'
         TipExportList        = 'Yüklü uygulama listesini CSV veya JSON dosyasına aktar'
         TipSelectAllInst     = 'Tüm yüklü uygulamaları seç veya seçimi kaldır'
         TipShowSystem        = 'Windows sistem bileşenlerini listede göster'
@@ -1981,7 +2278,7 @@ Ayrıntılar için listeyi kontrol edin."
         TipRestore           = 'Önceki boyut'
         TipClose             = 'Kapat'
         TipRetryFailed       = 'Daha önce başarısız olan paketleri tekrar indir'
-        TipLang              = 'İngilizce ve Türkçe arasında geçiş yap'
+        TipLang              = 'Dili değiştir (döngü için tıkla)'
         TipCmbPackage        = "Paket Aile Adı, Ürün Kimliği veya Mağaza URL'si girin"
         TipCmbArch           = 'Getirilecek paketin işlemci mimarisini seçin'
         TipCmbRing           = 'Mağaza yayın kanalını seçin (Retail = kararlı)'
@@ -2008,6 +2305,8 @@ Ayrıntılar için listeyi kontrol edin."
         WingetNoPackages     = 'Paket yüklenmedi — önce Yenile tıklayın'
         WingetUpdating       = '[{0}/{1}] güncelleniyor...'
         WingetInstalling     = 'Kuruluyor...'
+        WingetDownloading    = 'İndiriliyor...'
+        WingetVerifying      = 'Doğrulanıyor...'
         WingetDone           = 'Tamamlandı: {0} başarılı'
         WingetDoneFail       = 'Tamamlandı: {0} başarılı, {1} hata'
         WingetCount          = '{0} / {1} paket ({2} seçili)'
@@ -2059,6 +2358,7 @@ Ayrıntılar için listeyi kontrol edin."
         WingetAllSources     = 'Tümü'
         WingetEmpty          = 'Mevcut filtreyle eşleşen Winget paketi yok.'
         WingetMissingAction  = 'Ayarlar → Winget Güncelle'
+        WingetUacPrompt      = "winget lisansı için yönetici onayı (UAC) gerekiyor.`n`nLütfen ardından çıkacak Windows güvenlik onay penceresini onaylayın."
         TipWingetSource      = 'Paketleri kaynağa göre filtrele (Tümü / winget / msstore)'
         TipWingetMore        = 'Daha fazla Winget işlemi'
         TipWingetCancel      = 'Aktif Winget işlemini iptal et'
@@ -2076,6 +2376,7 @@ Ayrıntılar için listeyi kontrol edin."
         BtnDlRefresh         = 'Yenile'
         BtnDlOpenFolder      = 'Klasörü Aç'
         BtnDlCleanPart       = '.part Temizle'
+        BtnDlClear           = 'Temizle'
         BtnLogCopy           = 'Kaydı Kopyala'
         BtnLogClear          = 'Temizle'
         BtnCardInstall       = 'Kur'
@@ -2132,6 +2433,18 @@ Ayrıntılar için listeyi kontrol edin."
         SetWingetFailManual  = '✘ Microsoft Store → App Installer uygulamasını elle kurun/güncelleyin.'
         SetWingetInstalling  = '⟳ İndirme tamamlandı, paket kuruluyor...'
         SetWingetDownloading = 'İndiriliyor'
+        SetWingetRepair      = 'Winget Onar'
+        SetWingetRepairSub   = "App Installer'ı yeniden kaydeder ve kullanıcı PATH'ini onarır; winget CMD ve PowerShell'de çalışır"
+        SetWingetRepairBtn   = '⚙ Onar'
+        SetWingetRepairing   = '⟳ Winget onarılıyor...'
+        SetWingetRepairDone  = '✔ Winget onarımı tamamlandı — {0}'
+        SetWingetRepairFail  = '✘ Winget onarımı başarısız: {0}'
+        SetWingetRepairStep1 = "⟳ Adım 1/3 — App Installer yeniden kaydediliyor..."
+        SetWingetRepairStep2 = "⟳ Adım 2/3 — kullanıcı PATH'i onarılıyor..."
+        SetWingetRepairStep3 = '⟳ Adım 3/3 — winget doğrulanıyor...'
+        SetWingetAutoRepair  = 'Winget Otomatik Onarım'
+        SetWingetAutoRepairSub = "Winget bozuk veya bulunamadığında App Installer'ı yeniden kaydedip PATH'i otomatik onarır"
+        TipAutoRepairWinget  = 'Winget bulunamadığında veya çalışmadığında onarımı başlangıçta otomatik çalıştır'
         BtnOpenDlFolderShort = 'Aç'
         BtnOpenSettingsFolder = 'Ayar Klasörü'
         BtnResetSettings     = 'Varsayılanları Sıfırla'
@@ -2157,6 +2470,7 @@ Ayrıntılar için listeyi kontrol edin."
         TipRestoreHidden     = 'Daha önce gizlenen tüm uygulamaları ve Winget güncellemelerini geri göster'
         TipUpdateWinget      = "Winget'i (App Installer) güncelle veya kur"
         TipCheckWinget       = 'Yüklü Winget sürümünü kontrol et'
+        TipRepairWinget      = "App Installer'ı yeniden kaydeder, kullanıcı PATH'ini düzeltir ve winget'in her terminalde çalıştığını doğrular"
         TipNavFetch          = 'Microsoft Store paketlerini getir ve indir (Ctrl+1)'
         TipNavInstalled      = 'Yüklü Store uygulamalarını ve güncellemeleri yönet (Ctrl+2)'
         TipNavWinget         = 'Winget paketlerini ve güncellemeleri yönet (Ctrl+3)'
@@ -2179,6 +2493,12 @@ Ayrıntılar için listeyi kontrol edin."
         DlCardDeleteTitle    = 'İndirilen Dosyayı Sil'
         DlCardDeleteMsg      = "'{0}' kalıcı olarak silinsin mi?"
         DlCardDeleted        = 'Silindi: {0}'
+        TipDlClear           = 'İndirme klasörlerindeki tüm dosyaları silip listeyi temizle'
+        DlClearTitle         = 'İndirilenleri Temizle'
+        DlClearMsg           = 'İndirme klasör(ler)indeki tüm {0} dosya kalıcı olarak silinsin mi? Bu işlem geri alınamaz.'
+        DlCleared            = 'İndirme klasör(ler)inden {0} dosya temizlendi.'
+        DlClearEmpty         = 'İndirme klasör(ler)inde dosya bulunamadı.'
+        DlClearBusy          = 'İndirme devam ediyor. Lütfen bekleyin.'
         HistoryClearTitle    = 'Geçmişi Temizle'
         HistoryClearMsg      = 'Tüm geçmiş kayıtları temizlensin mi? Bu işlem geri alınamaz.'
         HistoryCleared       = 'Geçmiş temizlendi.'
@@ -2201,6 +2521,9 @@ Ayrıntılar için listeyi kontrol edin."
         StoreOpenFailed       = 'Microsoft Store açılamadı: {0}'
         BrowseAddedMsg        = '{0} dosya eklendi: {1} uygulama, {2} bağımlılık'
         FetchFoundMsg         = '{0} paket bulundu [mimari={1}, kanal={2}]'
+        FetchNoArchMsg        = "'{0}' mimarisi için paket bulunamadı. x64, ARM64 veya başka bir mimari deneyin."
+        EasterEggTitle        = 'Sürpriz! Gizli özelliği buldun.'
+        EasterEggSub          = 'Kapatmak için herhangi bir yere tıkla'
         DlReadyMsg            = '{0}/{1} dosya hazır -> {2}'
         DlDoneMsg             = '{0}/{1} indirildi -> {2}'
         DlDoneFailMsg         = '{0}/{1} indirildi, {2} başarısız -> {3}'
@@ -2227,9 +2550,3982 @@ Ayrıntılar için listeyi kontrol edin."
         DlCompleteFailDlgMsg  = '{0}/{1} paket indirildi, {2} başarısız.'
         DlCompleteFolderInfo  = 'Klasör: {0}'
         BtnInstallNow         = 'Şimdi Kur'
+        PkgTitleLatest = "Uygulama"
+        PkgTitleDep = "Bağımlılıklar"
+        PkgTitleOld = "Eski sürümler"
+        SettingsApplied = "Ayarlar uygulandı."
+        RgEmptyResponse = "rg-adguard boş yanıt döndürdü. Bağlantıyı veya ağı kontrol edin."
+        RgNoPackages = "Bu URL/kanal için paket bulunamadı. Farklı kanal deneyin."
+        UnitSpeedSuffix = "/sn"
+        UnitMinuteShort = "dk"
+        UnitSecondShort = "sn"
+        UnitSpeedMB = "MB/sn"
+        NoFailedRetry = "Tekrarlanacak başarısız öğe yok."
+        InstallingProgressFmt = "Kuruluyor ({0}/{1}): {2} · %{3}"
+        InstallerErrorPrefix = "Yükleyici Hatası"
+        InstallFailedPrefix = "Kurulum başarısız"
+        RemovingLegacyFmt = "Eski sürüm kaldırılıyor: {0}"
+        StoreServicesStoppedMsg = "Microsoft Store için gerekli bazı servisler kapalı:`n`n{0}`n`nDevam etmeden önce otomatik olarak başlatılsın mı?"
+        RequiresBuildFmt = "Build {0} gerekli (mevcut: {1})"
+        UnknownErrorHex = "Bilinmeyen hata ({0})"
+        WingetBatchCancelledSome = "İptal edildi. {0} paket güncellendi."
+        WingetBatchCancelled = "Güncelleme iptal edildi."
+    }
+    DE = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Pakete abrufen"
+        NavInstalled = "Installiert"
+        NavDownloads = "Downloads"
+        NavSettings = "Einstellungen"
+        NavHistory = "Verlauf"
+        NavWinget = "Winget"
+        PageFetch = "Store-Pakete abfragen"
+        PageFetchSub = "Microsoft-Store-URL, Produkt-ID oder Paketfamilienname einfügen"
+        PageInstalled = "Installierte Apps"
+        PageInstSub = "Lokal installierte MSIX-/APPX-Pakete"
+        PageDownloads = "Downloads"
+        PageDlSub = "Zuvor heruntergeladene Paketdateien"
+        PageSettings = "Einstellungen"
+        PageSetSub = "App-Einstellungen und Standardwerte"
+        PageHistory = "Verlauf"
+        PageHistSub = "Letzte Abruf- und Installationsvorgänge"
+        LblUrl = "Microsoft-Store-URL oder Produkt-ID (optional)"
+        LblFieldPackage = "Paketname / Produkt-ID"
+        LblFieldArch = "Architektur"
+        LblFieldRing = "Release-Ring"
+        BtnFetch = "Abrufen"
+        BtnSelectAll = "Alle auswählen"
+        BtnDeselectAll = "Auswahl aufheben"
+        BtnDownloadAll = "Alle herunterladen"
+        BtnBrowse = "Lokale Datei hinzufügen"
+        BtnReset = "Zurücksetzen"
+        BtnDownload = "Herunterladen"
+        BtnInstall = "Installieren"
+        BtnOpenFolder = "Downloadordner öffnen"
+        StatusReady = "Bereit"
+        StatusFetch = "Paketinformationen werden abgerufen..."
+        StatusNoUrl = "Bitte eine URL oder Produkt-ID eingeben."
+        BtnLang = "DE"
+        FetchHint = "App-Namen, Produkt-ID (9N…), PackageFamilyName oder apps.microsoft.com-Link einfügen"
+        PhSearchCapsule = "Paketname, Produkt-ID oder Store-Link..."
+        LblDepsHdr = "Abhängigkeiten"
+        PaidWarnTitle = "Kostenpflichtiges Microsoft-Store-Paket ({0})"
+        PaidWarnTitleNoPrice = "Kostenpflichtiges Microsoft-Store-Paket"
+        PaidWarnBody = "Diese App ist im Microsoft Store als kostenpflichtig gelistet. Ohne gekaufte Lizenz in Ihrem Microsoft-Konto schlägt der Start nach der Installation mit Fehler 0x803F8001 fehl. Falls eine kostenlose Desktop-Version existiert, installieren Sie diese über den Winget-Tab oder die Website des Entwicklers."
+        PaidWarnTrialNote = " (Eine kostenlose Testversion lizenziert nicht das vollständige Paket.)"
+        BtnOpenStoreShort = "Store öffnen"
+        PaidDlgTitle = "Kostenpflichtige Microsoft-Store-App"
+        PaidDlgMsgDownload = "$([char]0x201E){0}$([char]0x201C) scheint eine kostenpflichtige Microsoft-Store-App zu sein{1}. Trotzdem herunterladen?"
+        PaidDlgMsgInstall = "$([char]0x201E){0}$([char]0x201C) scheint eine kostenpflichtige Microsoft-Store-App zu sein{1}. Trotzdem installieren?"
+        PaidDlgDetails = "Das Sideloading eines kostenpflichtigen MSIX-/APPX-Pakets umgeht die Microsoft-Store-Lizenzierung nicht. Wenn Ihr Konto diese App nicht besitzt, blockiert Windows den Start mit Fehler 0x803F8001. Prüfen Sie den Winget-Tab oder die offizielle Website, falls ein kostenloser Desktop-Installer verfügbar ist."
+        StatusCheckingPaid = "Preis/Lizenz im Microsoft Store wird geprüft..."
+        StatusPaidCancelled = "Download abgebrochen (kostenpflichtige Microsoft-Store-App)."
+        LblDepsSummary = "{0} Pakete · {1}"
+        LblDepsSummary1 = "{0} Paket · {1}"
+        BtnDepsRemoveAll = "Auswahl aufheben"
+        BtnDepsSelectAll = "Alle auswählen"
+        LblOlderSummary = "Ältere Versionen ({0}) · {1}"
+        BtnOlderShow = "Anzeigen"
+        BtnOlderHide = "Ausblenden"
+        LblSelectedFmt = "{0} ausgewählt"
+        LblConn = "Verbunden"
+        BtnUninstallSelected = "Ausgewählte deinstallieren"
+        BtnUpdateSelected = "Ausgewählte aktualisieren"
+        BtnRescan = "Neu scannen"
+        BtnExportList = "Liste exportieren"
+        ExportDialogTitle = "Liste installierter Apps exportieren"
+        ExportFilterCsv = "CSV-Dateien (*.csv)|*.csv"
+        ExportFilterJson = "JSON-Dateien (*.json)|*.json"
+        ExportSuccess = "{0} Apps exportiert nach: {1}"
+        ExportError = "Export fehlgeschlagen: {0}"
+        ExportNoData = "Keine App-Daten zum Exportieren. Führen Sie zuerst einen Scan aus."
+        ChkSelectAllInst = "Alle auswählen"
+        ChkShowSystemApps = "System-Apps anzeigen"
+        LblRing = "Ring:"
+        LblInstall = "Installation:"
+        RadAllUsers = "Alle Benutzer"
+        RadCurrentUser = "Aktueller Benutzer"
+        ColApplication = "Anwendung"
+        ColInstalled = "Installierte Version"
+        ColStore = "Store-Version"
+        ColAvailable = "Verfügbar"
+        ColSource = "Quelle"
+        ColStatus = "Status"
+        ColVersion = "Version"
+        ColSize = "Größe"
+        ColPackage = "Paket"
+        CtxCopyName = "Dateinamen kopieren"
+        CtxCopyVersion = "Version kopieren"
+        CtxCopyUrl = "Download-URL kopieren"
+        CtxCopyStoreId = "Store-ID kopieren"
+        CtxSelectVer = "Version auswählen..."
+        CtxFileInfo = "Dateiinformationen..."
+        CtxOpenUrl = "URL im Browser öffnen"
+        CtxOpenStore = "Im Microsoft Store öffnen"
+        CtxOpenFolder = "Downloadordner öffnen"
+        CtxRetryDl = "Download wiederholen"
+        CtxToggle = "Auswählen / Abwählen"
+        CtxInstUninstall = "Anwendung deinstallieren"
+        CtxInstCopyPfn = "PackageFamilyName kopieren"
+        CtxInstCopyName = "Namen kopieren"
+        CtxInstCopyVer = "Installierte Version kopieren"
+        CtxInstOpenStore = "Im Microsoft Store öffnen"
+        CtxInstOpenFolder = "Installationsordner öffnen"
+        BadgeLatest = "NEUESTE"
+        BadgeDep = "DEP"
+        BadgeOlder = "VERALTET"
+        BadgeUpToDate = "AKTUELL"
+        BadgeUpdateAvailable = "UPDATE VERFÜGBAR"
+        BadgeAhead = "NEUER"
+        BadgeChecking = "PRÜFUNG"
+        BadgeSystem = "SYSTEM"
+        BadgeNA = "N/V"
+        BadgeUnknown = "UNBEKANNT"
+        BadgeReady = "BEREIT"
+        BadgeQueued = "WARTET"
+        BadgeExists = "VORHANDEN"
+        BadgeComplete = "FERTIG"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "{0} Apps gefunden"
+        StatusUpdatesAvail = "{0} Update(s) verfügbar"
+        StatusFetching = "[{0}/{1}] Store-Versionen werden abgerufen..."
+        StatusDoneSummary = "Fertig ({0} aktuell, {1} Updates, {2} N/V)"
+        StatusCheckComplete = "Store-Versionsprüfung abgeschlossen. {0} Update(s) verfügbar."
+        StatusInstFound = "{0} installierte App(s) gefunden – Store-Versionen werden abgerufen..."
+        StatusScanning = "Wird gescannt..."
+        SetGeneral = "ALLGEMEIN"
+        SetDownloads = "DOWNLOADS"
+        SetInstall = "INSTALLATION"
+        SetAbout = "ÜBER"
+        SetUpdateLabel = "UPDATE"
+        SetUpdateCheckBtn = "Prüfen"
+        SetUpdateNowBtn = "Aktualisieren"
+        TipCheckAppUpdate = "GitHub auf eine neuere Version prüfen"
+        TipUpdateNow = "Neueste Version herunterladen und installieren"
+        UpdateStatusIdle = "Aktuelle Version: v{0}"
+        UpdateStatusChecking = "Suche nach Updates..."
+        UpdateStatusLatest = "Aktuell – v{0} ist die neueste Version."
+        UpdateStatusNew = "Neue Version verfügbar: v{0}"
+        UpdateStatusFailed = "Updateprüfung fehlgeschlagen: {0}"
+        UpdateStatusNoRelease = "Noch kein veröffentlichtes Release auf GitHub."
+        UpdateDownloading = "v{0} wird heruntergeladen..."
+        UpdateStatusReady = "v{0} heruntergeladen – App neu starten, um sie anzuwenden."
+        UpdateReadyTitle = "Update bereit"
+        UpdateReadyMsg = "Version {0} wurde heruntergeladen. App jetzt neu starten, um sie anzuwenden?"
+        UpdateAutoPromptMsg = "Version {0} ist verfügbar. Jetzt herunterladen und installieren?"
+        UpdateStatusDisabled = "Updateprüfungen sind in den Einstellungen deaktiviert."
+        SetUpdateChecksLabel = "Updateprüfung"
+        SetUpdateChecksSub = "Beim Start auf GitHub nach einer neuen Version suchen und vor dem Herunterladen fragen"
+        SetLangLabel = "Sprache"
+        SetLangSub = "Anzeigesprache der Oberfläche"
+        SetThemeLabel = "Design"
+        SetThemeSub = "Aus 15 verschiedenen Designs wählen"
+        SetFontLabel = "Schriftfamilie"
+        SetFontSub = "Schriftart der Oberfläche wählen"
+        SetFontSizeLabel = "Schriftgröße"
+        SetFontSizeSub = "Globale Textskalierung anpassen"
+        SetTextToneLabel = "Textfarbe"
+        SetTextToneSub = "Textkontrast und -wärme feinjustieren"
+        FontSizeSmall = "Klein"
+        FontSizeNormal = "Normal"
+        FontSizeLarge = "Groß"
+        FontSizeXLarge = "Sehr groß"
+        TextToneDefault = "Design-Standard"
+        TextToneHighContrast = "Hoher Kontrast"
+        TextToneSoftWarm = "Weich / Warm"
+        TextToneCoolCrisp = "Kühl / Klar"
+        TextToneAccent = "Akzentfarben"
+        SetWaveLabel = "Hintergrund-Overlay"
+        SetWaveSub = "Dezente visuelle Hintergrundeffekte wählen"
+        SetAnimLabel = "Ladeanimation"
+        SetAnimSub = "Anzeigestil während Scans in $([char]0x201E)Installiert$([char]0x201C) / $([char]0x201E)Winget$([char]0x201C)"
+        AnimSpinner = "Spinner (drehend)"
+        AnimDots = "Punkte (hüpfend)"
+        AnimProgress = "Fortschrittsbalken"
+        AnimNone = "Keine (nur Text)"
+        SetViewLabel = "Standard-App-Ansicht"
+        SetViewSub = "Listen- oder Rasterlayout (Karten) für die Tabs $([char]0x201E)Installiert$([char]0x201C) und $([char]0x201E)Winget$([char]0x201C)"
+        ViewList = "Liste"
+        ViewGrid = "Raster (Karten)"
+        OverlayNone = "Keine"
+        OverlayWave = "Welle"
+        OverlayGrid = "Raster"
+        SetDlFolderLabel = "Standard-Downloadordner"
+        SetArchLabel = "Architektur"
+        SetArchSub = "Standard-Paketarchitektur"
+        SetRingLabel = "Standard-Ring"
+        SetRingSub = "Store-Release-Ring"
+        SetForceReinstallLabel = "Neuinstallation erzwingen"
+        SetForceReinstallSub = "Vorhandene Version vor der Installation entfernen (immer neu installieren)"
+        SetDeleteAfterInstallLabel = "Nach Installation löschen"
+        SetDeleteAfterInstallSub = "Heruntergeladene Paketdatei nach erfolgreicher Installation löschen"
+        SetAutoInstallLabel = "Automatisch nach Download installieren"
+        SetAutoInstallSub = "Installation direkt nach Abschluss des Downloads starten"
+        SetShowInstallPopupLabel = "Installationsergebnis anzeigen"
+        SetShowInstallPopupSub = "Nach der Installation den Dialog $([char]0x201E)OK / App öffnen$([char]0x201C) anzeigen"
+        SetApplyBtn = "Einstellungen anwenden"
+        SetRuntimeLabel = "LAUFZEIT"
+        SetTargetOSLabel = "ZIEL-BS"
+        DlgOK = "OK"
+        DlgCancel = "Abbrechen"
+        DlgYes = "Ja"
+        DlgNo = "Nein"
+        BtnChangeDlFolder = "Ändern"
+        DlOverallProgress = "GESAMTFORTSCHRITT"
+        DlSpeed = "GESCHWINDIGKEIT"
+        DlETA = "RESTZEIT"
+        DlQueued = "IN WARTESCHLANGE"
+        DlInstallerLog = "INSTALLER-PROTOKOLL"
+        DlNoActivity = "Noch keine Aktivität."
+        ColTime = "Zeit"
+        ColResult = "Ergebnis"
+        BtnCancel = "✕ Abbrechen"
+        BtnCancelDownload = "Download abbrechen"
+        BtnCancelling = "Wird abgebrochen..."
+        PhUrl = "Store-URL, Produkt-ID oder PackageFamilyName einfügen"
+        PhInstSearch = "Installierte Apps filtern..."
+        HistoryEmpty = "Noch kein Verlauf. Installierte oder heruntergeladene Pakete erscheinen hier."
+        DlEmpty = "Keine heruntergeladenen Pakete gefunden. Rufen Sie Pakete im Tab $([char]0x201E)Pakete abrufen$([char]0x201C) ab und laden Sie sie herunter."
+        StatusUpdateQueue = "Update {0}/{1}: {2} wird abgerufen..."
+        StatusUpdateQueueDone = "Update-Warteschlange abgeschlossen: {0}/{1} erfolgreich aktualisiert"
+        StatusUpdateQueueFinished = "Update-Warteschlange beendet."
+        StatusUpdateQueueProcessed = "Erfolgreich aktualisiert: {0} von {1}"
+        UpdateQueueTitle = "Updates abgeschlossen"
+        UpdateQueueConfirmMsg = "{0} App(s) über den Tab $([char]0x201E)Abrufen$([char]0x201C) zur Aktualisierung einreihen?"
+        UpdateQueueConfirmSub = "Jede App wird nacheinander abgerufen, heruntergeladen und installiert."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Ausgewählte aktualisieren"
+        NoSelectionTitle = "Keine Auswahl"
+        NoSelectionMsg = "Keine Apps ausgewählt. Aktivieren Sie zuerst die Kästchen neben Apps mit der Markierung $([char]0x201E){0}$([char]0x201C)."
+        NoSelectionUninstall = "Keine Apps ausgewählt. Aktivieren Sie zuerst die Kästchen neben den Apps, die Sie entfernen möchten."
+        AdminTitle = "Administratorrechte empfohlen"
+        AdminMsgUpdate = "Das Entfernen für ALLE Benutzer erfordert Administratorrechte.`n`nOhne Administratorrechte wird nur die Installation des aktuellen Benutzers entfernt."
+        AdminContinue = "Trotzdem fortfahren?"
+        AdminMsgInstall = "Die Installation funktioniert am besten als Administrator.`n`nOhne Administratorrechte funktioniert nur die Installation für den $([char]0x201E)aktuellen Benutzer$([char]0x201C)."
+        UninstallTitle = "Anwendung deinstallieren"
+        UninstallMsg = "$([char]0x201E){0}$([char]0x201C) wird vollständig von Ihrem Computer entfernt."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Ausgewählte deinstallieren"
+        UninstallSelectedMsg = "{0} App(s) deinstallieren? Dieser Vorgang kann nicht rückgängig gemacht werden."
+        UninstallResultTitle = "Deinstallationsergebnis"
+        UninstallResultMsg = "Deinstallation abgeschlossen."
+        UninstallSuccess = "Erfolgreich: {0}"
+        UninstallFailed = "Fehlgeschlagen: {0}"
+        InstallResultTitle = "Installationsergebnis"
+        InstallResultSuccess = "{0} Paket(e) erfolgreich installiert."
+        InstallResultIssues = "Installation mit Problemen abgeschlossen."
+        InstallResultDetails = "Erfolgreich: {0}`nFehlgeschlagen: {1}`n`nDetails siehe Liste."
+        MissingDepsTitle = "Fehlende Abhängigkeiten"
+        MissingDepsMsg = "Paket $([char]0x201E){0}$([char]0x201C) benötigt fehlende Abhängigkeiten. Trotzdem installieren?"
+        NoPackagesTitle = "Keine Pakete"
+        NoPackagesMsg = "Keine installierbaren Pakete gefunden."
+        NoPackagesDetails = "Gesucht wurde nach .appx / .msix / .appxbundle / .msixbundle / .exe / .msi in:`n{0}"
+        FileInfoTitle = "Dateiinformationen"
+        FileInfoMsg = "Paketdetails:"
+        SelectVerMsg = "Wählen Sie eine andere Version dieses Pakets aus den abgerufenen Ergebnissen."
+        DlFolderNotFound = "Downloadordner nicht gefunden: {0}"
+        BtnRetryFailed = "Fehlgeschlagene wiederholen"
+        RetryAttempt = "Wiederholung {0}/{1}"
+        RetryWait = "Warten {0}s..."
+        TipFetch = "Paketliste aus dem Microsoft Store abrufen (Enter)"
+        TipSelectAll = "Alle Pakete in der Liste auswählen"
+        TipDeselectAll = "Auswahl aller Pakete aufheben"
+        TipDownloadAll = "Alle auswählen und Download starten"
+        TipBrowse = "Nach lokalen .appx/.msix-Paketdateien suchen"
+        TipReset = "Alle Ergebnisse löschen und laufende Vorgänge abbrechen"
+        TipDownload = "Ausgewählte Pakete in den Downloadordner laden"
+        TipInstall = "Heruntergeladene Pakete auf diesem PC installieren"
+        TipOpenFolder = "Downloadordner im Explorer öffnen"
+        TipCancel = "Aktuellen Abruf-, Download- oder Installationsvorgang abbrechen"
+        TipRescan = "Installierte Apps neu scannen und Store-Versionen aktualisieren"
+        TipUpdateSelected = "Ausgewählte Apps mit neuerer Store-Version aktualisieren"
+        TipUninstallSelected = "Ausgewählte Apps von diesem PC deinstallieren"
+        TipViewGrid = "Zur Rasteransicht (Karten) wechseln"
+        TipViewList = "Zur Listenansicht wechseln"
+        TipExportList = "Liste installierter Apps als CSV- oder JSON-Datei exportieren"
+        TipSelectAllInst = "Alle installierten Apps aus- oder abwählen"
+        TipShowSystem = "Windows-Systemkomponenten in die Liste aufnehmen"
+        TipTheme = "Zum nächsten Design wechseln"
+        TipThemeNext = "Zum Design {0} wechseln"
+        TipMinimize = "Minimieren"
+        TipMaximize = "Maximieren"
+        TipRestore = "Wiederherstellen"
+        TipClose = "Schließen"
+        TipRetryFailed = "Download zuvor fehlgeschlagener Pakete wiederholen"
+        TipLang = "Sprache wechseln (klicken zum Durchschalten)"
+        TipCmbPackage = "PackageFamilyName, Produkt-ID oder Store-URL eingeben oder auswählen"
+        TipCmbArch = "Prozessorarchitektur des abzurufenden Pakets wählen"
+        TipCmbRing = "Store-Release-Kanal wählen (Retail = stabil)"
+        TipTxtUrl = "Microsoft-Store-URL oder Produkt-ID hier einfügen"
+        TipInstalledSearch = "Tippen, um die Liste installierter Apps nach Namen zu filtern"
+        WingetSearchPh = "Installierte Pakete durchsuchen..."
+        WingetRefresh = "⟳ Aktualisieren"
+        WingetShowUpdates = "Nur Updates anzeigen"
+        WingetAllUsers = "Bereich $([char]0x201E)Alle Benutzer$([char]0x201C)"
+        WingetSelectAll = "Alle auswählen"
+        WingetDeselectAll = "Auswahl aufheben"
+        WingetUpdateSel = "⬆ Ausgewählte aktualisieren"
+        WingetUpgradeAll = "Alle aktualisieren"
+        WingetChecking = "Winget wird geprüft..."
+        WingetReady = "Bereit – zum Laden der Pakete auf $([char]0x201E)Aktualisieren$([char]0x201C) klicken"
+        WingetNotFound = "winget nicht gefunden. App Installer aus dem Store installieren."
+        WingetNotAvail = "winget nicht verfügbar."
+        WingetRunning = "winget list wird ausgeführt..."
+        WingetLoadingSub = "Installierte Pakete werden gescannt – dies kann einige Sekunden dauern"
+        WingetError = "Fehler: winget-Ausgabe konnte nicht abgerufen werden."
+        WingetLoaded = "{0} Pakete geladen"
+        WingetLoadedUpd = "{0} Pakete geladen – {1} Update(s) verfügbar"
+        WingetNoPackages = "Keine Pakete geladen – zuerst auf $([char]0x201E)Aktualisieren$([char]0x201C) klicken"
+        WingetUpdating = "[{0}/{1}] Wird aktualisiert..."
+        WingetInstalling = "Wird installiert..."
+        WingetDownloading = "Wird heruntergeladen..."
+        WingetVerifying = "Wird überprüft..."
+        WingetDone = "Fertig: {0} erfolgreich"
+        WingetDoneFail = "Fertig: {0} erfolgreich, {1} fehlgeschlagen"
+        WingetCount = "{0} / {1} Pakete ({2} ausgewählt)"
+        WingetCountUpd = "{0} / {1} Pakete ({2} ausgewählt) – {3} Update(s)"
+        WingetTipRefresh = "Installierte Pakete aus winget neu laden"
+        WingetTipShowUpd = "Nur Pakete mit verfügbarem Update anzeigen"
+        WingetTipAllUsers = "Vorgänge auf alle Benutzer anwenden (erfordert Admin)"
+        WingetTipSelectAll = "Alle sichtbaren Pakete auswählen"
+        WingetTipDeselectAll = "Auswahl aller Pakete aufheben"
+        WingetTipUpdateSel = "Ausgewählte Pakete aktualisieren"
+        WingetTipUpgradeAll = "Alle Pakete mit verfügbarem Update aktualisieren"
+        PageWingetSub = "Installierte Winget-Pakete und Updates verwalten"
+        WingetBadgeUpdate = "↑ Update verfügbar"
+        WingetBadgeDone = "Aktualisiert ✓"
+        WingetBadgeUpToDate = "✓ Aktuell"
+        WingetHideUpdate = "Update ausblenden"
+        WingetShowUpdate = "Update wieder anzeigen"
+        WingetBadgeHidden = "— Ausgeblendet"
+        InstHideApp = "App ausblenden"
+        BadgeDownloaded = "HERUNTERGELADEN"
+        BadgeFailed = "FEHLGESCHLAGEN"
+        BadgeInstalled = "INSTALLIERT"
+        BadgeMainApp = "HAUPT-APP"
+        BadgeDependency = "ABHÄNGIGKEIT"
+        BadgeUninstalled = "DEINSTALLIERT"
+        PhFetchFilter = "Ergebnisse filtern..."
+        ChkHideOlder = "Ältere ausblenden"
+        FetchEmpty = "Keine Pakete geladen. Wählen Sie oben eine App aus oder fügen Sie eine Microsoft-Store-URL ein und klicken Sie auf $([char]0x201E)Abrufen$([char]0x201C)."
+        TipFetchFilter = "Abgerufene Pakete nach Name, Version oder Status filtern"
+        TipHideOlder = "Ältere/veraltete Paketversionen aus der Liste ausblenden"
+        ChkUpdatesOnly = "Nur Updates"
+        TipUpdatesOnly = "Nur Apps mit verfügbarem Store-Update anzeigen"
+        TipClearSearch = "Suche löschen"
+        TipInstMore = "Weitere Aktionen"
+        TipInstCancel = "Aktiven Scan-, Update- oder Deinstallationsvorgang abbrechen"
+        TipInstRing = "Store-Release-Kanal für Updateprüfungen wählen"
+        InstalledEmpty = "Keine installierten Apps entsprechen dem aktuellen Filter."
+        CtxInstUpdateOne = "Diese App aktualisieren"
+        CtxInstCopyStoreVer = "Store-Version kopieren"
+        CtxInstToggleCheck = "Auswählen / Abwählen"
+        CtxInstExportList = "Liste exportieren..."
+        CtxInstSelectUpdatable = "Nur aktualisierbare auswählen"
+        CtxInstRestoreHidden = "Ausgeblendete Apps wiederherstellen"
+        CtxInstCopyPfns = "Ausgewählte PFNs kopieren"
+        WingetAllSources = "Alle"
+        WingetEmpty = "Keine Winget-Pakete entsprechen dem aktuellen Filter."
+        WingetMissingAction = "Zu Einstellungen → Winget aktualisieren"
+        WingetUacPrompt = "Administratorgenehmigung (UAC) ist erforderlich, um winget zu lizenzieren.`n`nBitte bestätigen Sie die nächste Windows-Sicherheitsabfrage."
+        TipWingetSource = "Pakete nach Quelle filtern (Alle / winget / msstore)"
+        TipWingetMore = "Weitere Winget-Aktionen"
+        TipWingetCancel = "Aktiven Winget-Vorgang abbrechen"
+        CtxWingetUpgradeOne = "Paket aktualisieren"
+        CtxWingetUninstall = "Deinstallieren..."
+        CtxWingetInfo = "Paketinformationen..."
+        CtxWingetCopyId = "ID kopieren"
+        CtxWingetCopyName = "Namen kopieren"
+        CtxWingetCopyVer = "Version kopieren"
+        CtxWingetCopyCmd = "Upgrade-Befehl kopieren"
+        CtxWingetSelectUpdatable = "Nur aktualisierbare auswählen"
+        CtxWingetExport = "Liste exportieren..."
+        CtxWingetRestoreHidden = "Ausgeblendete Updates wiederherstellen"
+        BtnDlRefresh = "Aktualisieren"
+        BtnDlOpenFolder = "Ordner öffnen"
+        BtnDlCleanPart = ".part-Dateien bereinigen"
+        BtnDlClear = "Leeren"
+        BtnLogCopy = "Protokoll kopieren"
+        BtnLogClear = "Protokoll leeren"
+        BtnCardInstall = "Installieren"
+        BtnCardOpen = "Ordner"
+        BtnCardDelete = "Löschen"
+        DlFilesHdr = "DATEIEN"
+        DlTotalSizeHdr = "GESAMTGRÖSSE"
+        DlFolderHdr = "HERUNTERGELADEN"
+        TipDlRefresh = "Liste der heruntergeladenen Dateien aktualisieren"
+        TipDlOpenFolder = "Downloadordner im Explorer öffnen"
+        TipDlCleanPart = "Unvollständige .part-Downloads löschen"
+        TipLogCopy = "Installer-Protokoll in die Zwischenablage kopieren"
+        TipLogClear = "Installer-Protokollausgabe leeren"
+        PhHistorySearch = "Verlauf durchsuchen..."
+        HistFilterAll = "Alle"
+        HistFilterDownloaded = "Heruntergeladen"
+        HistFilterInstalled = "Installiert"
+        HistFilterFailed = "Fehlgeschlagen"
+        HistFilterUninstalled = "Deinstalliert"
+        BtnHistoryExport = "Exportieren"
+        BtnHistoryClear = "Leeren"
+        TipHistorySearch = "Verlaufseinträge nach Paketname oder Ergebnis filtern"
+        TipHistoryFilter = "Verlauf nach Aktionsergebnis filtern"
+        TipHistoryExport = "Verlauf als CSV oder JSON exportieren"
+        TipHistoryClear = "Alle Verlaufseinträge löschen"
+        CtxHistCopyName = "Paketnamen kopieren"
+        CtxHistCopyDetails = "Details kopieren"
+        CtxHistFetchAgain = "Erneut abrufen"
+        CtxHistRemove = "Eintrag entfernen"
+        SetWingetHdr = "WINGET-WERKZEUGE"
+        SetWingetUpdate = "Winget aktualisieren"
+        SetWingetUpdateSub = "Winget (App Installer) auf die neueste Version aktualisieren, um Hash-Fehler zu vermeiden"
+        SetWingetUpdateBtn = "⬆ Aktualisieren"
+        SetWingetVersion = "Installierte Version"
+        SetWingetCheckBtn = "↻ Prüfen"
+        SetWingetChecking = "⟳ Wird geprüft..."
+        SetWingetNotFound = "Nicht gefunden"
+        SetWingetError = "Fehler"
+        SetWingetUpdating = "Wird aktualisiert..."
+        SetWingetStep1Start = "⟳ Schritt 1/4 – wird gestartet..."
+        SetWingetStep1 = "⟳ Schritt 1/4 – Upgrade über winget-Quelle wird versucht..."
+        SetWingetStep2 = "⟳ Schritt 2/4 – msstore-Quelle wird versucht..."
+        SetWingetStep3 = "⟳ Schritt 3/4 – Store-Produkt-ID wird versucht..."
+        SetWingetStep4 = "⟳ Schritt 4/4 – neuestes Release von GitHub wird heruntergeladen..."
+        SetWingetStep1Of1 = "⟳ Schritt 1/1 – neuestes Release von GitHub wird heruntergeladen..."
+        SetWingetNotInstalledGh = "⟳ Winget ist nicht installiert – Installation von GitHub..."
+        SetWingetSuccess = "✔ Winget erfolgreich aktualisiert! Bitte die App neu starten."
+        SetWingetSuccessStore = "✔ Winget (msstore) aktualisiert! Bitte die App neu starten."
+        SetWingetSuccessGh = "✔ Winget {0} von GitHub installiert/aktualisiert! Bitte die App neu starten."
+        SetWingetFailBundle = "✘ Kein .msixbundle im neuesten GitHub-Release gefunden."
+        SetWingetFailGh = "✘ GitHub-Installation fehlgeschlagen: {0}"
+        SetWingetFailManual = "✘ Bitte App Installer manuell aus dem Microsoft Store installieren/aktualisieren."
+        SetWingetInstalling = "⟳ Download abgeschlossen, Paket wird installiert..."
+        SetWingetDownloading = "Wird heruntergeladen"
+        SetWingetRepair = "Winget reparieren"
+        SetWingetRepairSub = "App Installer neu registrieren und Benutzer-PATH reparieren, damit winget in CMD und PowerShell funktioniert"
+        SetWingetRepairBtn = "⚙ Reparieren"
+        SetWingetRepairing = "⟳ Winget wird repariert..."
+        SetWingetRepairDone = "✔ Winget-Reparatur abgeschlossen – {0}"
+        SetWingetRepairFail = "✘ Winget-Reparatur fehlgeschlagen: {0}"
+        SetWingetRepairStep1 = "⟳ Schritt 1/3 – App Installer wird neu registriert..."
+        SetWingetRepairStep2 = "⟳ Schritt 2/3 – Benutzer-PATH wird repariert..."
+        SetWingetRepairStep3 = "⟳ Schritt 3/3 – winget wird geprüft..."
+        SetWingetAutoRepair = "Winget automatisch reparieren"
+        SetWingetAutoRepairSub = "App Installer automatisch neu registrieren und PATH korrigieren, wenn winget defekt oder fehlend ist"
+        TipAutoRepairWinget = "Winget-Reparatur beim Start automatisch ausführen, wenn winget nicht gefunden wird oder fehlschlägt"
+        BtnOpenDlFolderShort = "Öffnen"
+        BtnOpenSettingsFolder = "Einstellungsordner"
+        BtnResetSettings = "Standard wiederherstellen"
+        BtnRestoreHidden = "Ausgeblendete wiederherstellen"
+        BtnRestoreHiddenCount = "Ausgeblendete wiederherstellen ({0})"
+        SettingsSavedMsg = "✓ Einstellungen gespeichert"
+        ResetSettingsTitle = "Einstellungen zurücksetzen"
+        ResetSettingsMsg = "Alle Anwendungseinstellungen auf ihre Standardwerte zurücksetzen?"
+        RestoreHiddenDone = "{0} ausgeblendete(s) Element(e) wiederhergestellt."
+        RestoreHiddenNone = "Keine ausgeblendeten Apps oder Updates zum Wiederherstellen."
+        TipSetLang = "Anzeigesprache ändern"
+        TipSetTheme = "Farbschema der Anwendung wählen"
+        TipSetOverlay = "Dezente Hintergrundmuster-Überlagerung wählen"
+        TipSetDlFolder = "Standardordner für heruntergeladene Pakete wählen"
+        TipSetOpenDlFolder = "Aktuellen Downloadordner im Explorer öffnen"
+        TipSetArch = "Standard-Ziel-CPU-Architektur für Store-Abfragen"
+        TipSetRing = "Standard-Release-Kanal des Microsoft Store"
+        TipSetForceReinstall = "Vorhandene App vor der Neuinstallation deinstallieren"
+        TipSetDeleteAfterInstall = "Paketdateien nach erfolgreicher Installation entfernen"
+        TipOpenSettingsFolder = "Ordner mit settings.json öffnen"
+        TipResetSettings = "Alle Einstellungen auf Werkseinstellungen zurücksetzen"
+        TipRestoreHidden = "Alle zuvor ausgeblendeten Apps und Winget-Updates wieder einblenden"
+        TipUpdateWinget = "Winget (App Installer) aktualisieren oder installieren"
+        TipCheckWinget = "Aktuell installierte Winget-Version prüfen"
+        TipRepairWinget = "App Installer neu registrieren, Benutzer-PATH korrigieren und prüfen, ob winget in jedem Terminal funktioniert"
+        TipNavFetch = "Microsoft-Store-Pakete abrufen und herunterladen (Strg+1)"
+        TipNavInstalled = "Installierte Store-Apps und Updates verwalten (Strg+2)"
+        TipNavWinget = "Winget-Pakete und Updates verwalten (Strg+3)"
+        TipNavDownloads = "Heruntergeladene Paketdateien und Installer-Protokoll anzeigen (Strg+4)"
+        TipNavHistory = "Letzte Download- und Installationshistorie anzeigen (Strg+5)"
+        TipNavSettings = "Darstellung, Ordner und Werkzeuge konfigurieren (Strg+6)"
+        SelectVerTitle = "Version auswählen"
+        SelectVerSub = "Eine Paketversion für {0} wählen:"
+        SelectVerColType = "Typ"
+        SelectVerColArch = "Architektur"
+        SelectVerApply = "Auswählen"
+        SelectVerNoAlt = "Keine anderen Versionen für dieses Paket in den aktuellen Abrufergebnissen gefunden."
+        CopiedToClipboard = "Kopiert: {0}"
+        CopyFailed = "Kopieren in die Zwischenablage fehlgeschlagen: {0}"
+        DownloadAllConfirmTitle = "Alle Pakete herunterladen"
+        DownloadAllConfirmMsg = "Diese Liste enthält {0} ältere Version(en). Klicken Sie auf Ja, um Neueste + Abhängigkeiten ({1} Element(e)) herunterzuladen, oder auf Nein, um ALLE {2} Element(e) herunterzuladen."
+        DlCleanPartDone = "{0} unvollständige .part-Datei(en) entfernt."
+        DlCleanPartNone = "Keine unvollständigen .part-Dateien gefunden."
+        DlCardDeleteTitle = "Heruntergeladene Datei löschen"
+        DlCardDeleteMsg = "$([char]0x201E){0}$([char]0x201C) endgültig löschen?"
+        DlCardDeleted = "Gelöscht: {0}"
+        TipDlClear = "Jede Datei in den Downloadordnern löschen und die Liste leeren"
+        DlClearTitle = "Downloads leeren"
+        DlClearMsg = "Alle {0} Datei(en) in den Downloadordner(n) endgültig löschen? Dies kann nicht rückgängig gemacht werden."
+        DlCleared = "{0} Datei(en) aus den Downloadordnern entfernt."
+        DlClearEmpty = "Keine Dateien in den Downloadordnern gefunden."
+        DlClearBusy = "Ein Download läuft. Bitte warten."
+        HistoryClearTitle = "Verlauf leeren"
+        HistoryClearMsg = "Alle Verlaufseinträge löschen? Dies kann nicht rückgängig gemacht werden."
+        HistoryCleared = "Verlauf geleert."
+        HistoryExportTitle = "Verlauf exportieren"
+        HistoryNoData = "Keine Verlaufseinträge zum Exportieren."
+        WingetUpgradeAllTitle = "Alle Pakete aktualisieren"
+        WingetUpgradeAllMsg = "Alle {0} Paket(e) mit verfügbaren Updates aktualisieren?"
+        WingetUninstallTitle = "Winget-Paket deinstallieren"
+        WingetUninstallMsg = "$([char]0x201E){0}$([char]0x201C) ({1}) deinstallieren?"
+        WingetUninstalling = "{0} wird deinstalliert..."
+        WingetUninstallOk = "Deinstalliert: {0}"
+        WingetUninstallFail = "Deinstallation fehlgeschlagen für {0}: {1}"
+        WingetInfoTitle = "Paketinformationen"
+        WingetInfoLoading = "Informationen für {0} werden geladen..."
+        WingetExportTitle = "Winget-Pakete exportieren"
+        WingetExportNoData = "Keine Winget-Pakete zum Exportieren."
+        WingetHideDone = "Update für $([char]0x201E){0}$([char]0x201C) ausgeblendet."
+        WingetUnhideDone = "Update-Sichtbarkeit für $([char]0x201E){0}$([char]0x201C) wiederhergestellt."
+        WingetHashFailHint = "Hash-Fehler: Wiederholung ohne Administratorrechte fehlgeschlagen. Winget über Einstellungen → Winget aktualisieren aktualisieren."
+        StoreOpenFailed = "Microsoft Store konnte nicht geöffnet werden: {0}"
+        BrowseAddedMsg = "{0} Datei(en) hinzugefügt: {1} App(s), {2} Abhängigkeit(en)"
+        FetchFoundMsg = "{0} Paket(e) gefunden [Arch={1}, Ring={2}]"
+        FetchNoArchMsg = "Keine Pakete für Architektur $([char]0x201E){0}$([char]0x201C) gefunden. Versuchen Sie x64, ARM64 oder eine andere Architektur."
+        EasterEggTitle = "Überraschung! Du hast das Geheimnis gefunden."
+        EasterEggSub = "Zum Schließen irgendwo klicken"
+        DlReadyMsg = "{0}/{1} Datei(en) bereit -> {2}"
+        DlDoneMsg = "{0}/{1} heruntergeladen -> {2}"
+        DlDoneFailMsg = "{0}/{1} heruntergeladen, {2} fehlgeschlagen -> {3}"
+        DlCancelledMsg = "Download abgebrochen ({0}/{1} abgeschlossen)."
+        OpCancelledMsg = "Vorgang abgebrochen."
+        ScanCancelledMsg = "Scan abgebrochen."
+        UninstallCancelledMsg = "Deinstallation abgebrochen ({0} entfernt)."
+        RingChangedHint = "Ring auf {0} geändert – klicken Sie auf $([char]0x201E)Neu scannen$([char]0x201C), um Store-Versionen zu aktualisieren."
+        InstNoUpdatable = "Keine aktualisierbaren Apps in der aktuellen Liste."
+        InstSelectedUpdatable = "{0} aktualisierbare(s) App(s) ausgewählt."
+        InstNoSelectedPfns = "Keine Apps zum Kopieren von PFNs ausgewählt."
+        InstCopiedPfns = "{0} PFN(s) in die Zwischenablage kopiert."
+        WgSelectedUpdatable = "{0} aktualisierbare(s) Paket(e) ausgewählt."
+        WgNoUpdatable = "Keine aktualisierbaren Pakete in der aktuellen Liste."
+        NoDownloadableSel = "Keine herunterladbaren Webpakete ausgewählt."
+        BtnOpenInstalledApp = "App öffnen"
+        TipOpenInstalledApp = "Installierte Anwendung starten"
+        CtxLaunchApp = "Installierte App öffnen"
+        LaunchAppFailed = "{0} konnte nicht gestartet werden: {1}"
+        DlCompleteTitle = "Download abgeschlossen"
+        DlCompleteDlgMsg = "{0}/{1} Paket(e) erfolgreich heruntergeladen."
+        DlReadyDlgMsg = "Alle {0}/{1} Paket(e) sind bereits heruntergeladen und bereit."
+        DlCompleteFailTitle = "Download mit Problemen abgeschlossen"
+        DlCompleteFailDlgMsg = "{0}/{1} Paket(e) heruntergeladen, {2} fehlgeschlagen."
+        DlCompleteFolderInfo = "Ordner: {0}"
+        BtnInstallNow = "Jetzt installieren"
+        PkgTitleLatest = "App"
+        PkgTitleDep = "Abhängigkeiten"
+        PkgTitleOld = "Ältere Versionen"
+        SettingsApplied = "Einstellungen angewendet."
+        RgEmptyResponse = "rg-adguard hat eine leere Antwort zurückgegeben. URL/Netzwerk prüfen."
+        RgNoPackages = "rg-adguard hat keine Pakete für diese URL/diesen Ring gefunden. Anderen Ring versuchen oder URL prüfen."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "min"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "MB/s"
+        NoFailedRetry = "Keine fehlgeschlagenen Elemente zum Wiederholen."
+        InstallingProgressFmt = "Wird installiert ({0}/{1}): {2} · {3}%"
+        InstallerErrorPrefix = "Installer-Fehler"
+        InstallFailedPrefix = "Installation fehlgeschlagen"
+        RemovingLegacyFmt = "Alte Version wird entfernt: {0}"
+        StoreServicesStoppedMsg = "Einige für den Microsoft Store erforderliche Dienste sind gestoppt:`n`n{0}`n`nVor dem Fortfahren automatisch starten?"
+        RequiresBuildFmt = "Build {0} erforderlich (aktuell: {1})"
+        UnknownErrorHex = "Unbekannter Fehler ({0})"
+        WingetBatchCancelledSome = "Abgebrochen. {0} Paket(e) aktualisiert."
+        WingetBatchCancelled = "Update abgebrochen."
+    }
+    ES = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Obtener paquetes"
+        NavInstalled = "Instaladas"
+        NavDownloads = "Descargas"
+        NavSettings = "Ajustes"
+        NavHistory = "Historial"
+        NavWinget = "Winget"
+        PageFetch = "Consultar paquetes de Store"
+        PageFetchSub = "Pega una URL de Microsoft Store, un ID de producto o un nombre de familia de paquetes"
+        PageInstalled = "Aplicaciones instaladas"
+        PageInstSub = "Paquetes MSIX / APPX instalados localmente"
+        PageDownloads = "Descargas"
+        PageDlSub = "Archivos de paquete descargados anteriormente"
+        PageSettings = "Ajustes"
+        PageSetSub = "Preferencias y valores predeterminados de la aplicación"
+        PageHistory = "Historial"
+        PageHistSub = "Historial reciente de obtención e instalación"
+        LblUrl = "URL de Microsoft Store o ID de producto (opcional)"
+        LblFieldPackage = "Nombre del paquete / ID de producto"
+        LblFieldArch = "Arquitectura"
+        LblFieldRing = "Anillo de versión"
+        BtnFetch = "Obtener"
+        BtnSelectAll = "Seleccionar todo"
+        BtnDeselectAll = "Deseleccionar todo"
+        BtnDownloadAll = "Descargar todo"
+        BtnBrowse = "Añadir archivo local"
+        BtnReset = "Restablecer"
+        BtnDownload = "Descargar"
+        BtnInstall = "Instalar"
+        BtnOpenFolder = "Abrir carpeta de descargas"
+        StatusReady = "Listo"
+        StatusFetch = "Obteniendo información del paquete..."
+        StatusNoUrl = "Introduce una URL o un ID de producto."
+        BtnLang = "ES"
+        FetchHint = "Pega el nombre de una app, un ID de producto (9N…), un PackageFamilyName o un enlace de apps.microsoft.com"
+        PhSearchCapsule = "Nombre del paquete, ID de producto o enlace de Store..."
+        LblDepsHdr = "Dependencias"
+        PaidWarnTitle = "Paquete de pago de Microsoft Store ({0})"
+        PaidWarnTitleNoPrice = "Paquete de pago de Microsoft Store"
+        PaidWarnBody = "Esta app figura como de pago en Microsoft Store. Sin una licencia comprada en tu cuenta de Microsoft, al iniciarla tras la instalación fallará con el error 0x803F8001. Si existe una versión de escritorio gratuita, instálala desde la pestaña Winget o desde el sitio web del desarrollador."
+        PaidWarnTrialNote = " (La ficha de prueba gratuita no licencia el paquete completo)."
+        BtnOpenStoreShort = "Abrir Store"
+        PaidDlgTitle = "App de pago de Microsoft Store"
+        PaidDlgMsgDownload = "$([char]0x00AB){0}$([char]0x00BB) parece ser una app de pago de Microsoft Store{1}. ¿Quieres descargarla de todos modos?"
+        PaidDlgMsgInstall = "$([char]0x00AB){0}$([char]0x00BB) parece ser una app de pago de Microsoft Store{1}. ¿Quieres instalarla de todos modos?"
+        PaidDlgDetails = "La instalación local (sideloading) de un paquete MSIX/APPX de pago no omite la licencia de Microsoft Store. Si tu cuenta no posee esta app, Windows bloqueará el inicio con el error 0x803F8001. Consulta la pestaña Winget o el sitio web oficial si hay disponible un instalador de escritorio gratuito."
+        StatusCheckingPaid = "Comprobando precio/licencia en Microsoft Store..."
+        StatusPaidCancelled = "Descarga cancelada (app de pago de Microsoft Store)."
+        LblDepsSummary = "{0} paquetes · {1}"
+        LblDepsSummary1 = "{0} paquete · {1}"
+        BtnDepsRemoveAll = "Deseleccionar todo"
+        BtnDepsSelectAll = "Seleccionar todo"
+        LblOlderSummary = "Versiones anteriores ({0}) · {1}"
+        BtnOlderShow = "Mostrar"
+        BtnOlderHide = "Ocultar"
+        LblSelectedFmt = "{0} seleccionados"
+        LblConn = "Conectado"
+        BtnUninstallSelected = "Desinstalar seleccionadas"
+        BtnUpdateSelected = "Actualizar seleccionadas"
+        BtnRescan = "Volver a escanear"
+        BtnExportList = "Exportar lista"
+        ExportDialogTitle = "Exportar lista de aplicaciones instaladas"
+        ExportFilterCsv = "Archivos CSV (*.csv)|*.csv"
+        ExportFilterJson = "Archivos JSON (*.json)|*.json"
+        ExportSuccess = "{0} apps exportadas a: {1}"
+        ExportError = "Error al exportar: {0}"
+        ExportNoData = "No hay datos de apps para exportar. Ejecuta un escaneo primero."
+        ChkSelectAllInst = "Seleccionar todo"
+        ChkShowSystemApps = "Mostrar apps del sistema"
+        LblRing = "Anillo:"
+        LblInstall = "Instalación:"
+        RadAllUsers = "Todos los usuarios"
+        RadCurrentUser = "Usuario actual"
+        ColApplication = "Aplicación"
+        ColInstalled = "Versión instalada"
+        ColStore = "Versión de Store"
+        ColAvailable = "Disponible"
+        ColSource = "Origen"
+        ColStatus = "Estado"
+        ColVersion = "Versión"
+        ColSize = "Tamaño"
+        ColPackage = "Paquete"
+        CtxCopyName = "Copiar nombre de archivo"
+        CtxCopyVersion = "Copiar versión"
+        CtxCopyUrl = "Copiar URL de descarga"
+        CtxCopyStoreId = "Copiar ID de Store"
+        CtxSelectVer = "Seleccionar versión..."
+        CtxFileInfo = "Información del archivo..."
+        CtxOpenUrl = "Abrir URL en el navegador"
+        CtxOpenStore = "Abrir en Microsoft Store"
+        CtxOpenFolder = "Abrir carpeta de descargas"
+        CtxRetryDl = "Reintentar descarga"
+        CtxToggle = "Seleccionar / Deseleccionar"
+        CtxInstUninstall = "Desinstalar aplicación"
+        CtxInstCopyPfn = "Copiar PackageFamilyName"
+        CtxInstCopyName = "Copiar nombre"
+        CtxInstCopyVer = "Copiar versión instalada"
+        CtxInstOpenStore = "Abrir en Microsoft Store"
+        CtxInstOpenFolder = "Abrir carpeta de instalación"
+        BadgeLatest = "ÚLTIMA"
+        BadgeDep = "DEP"
+        BadgeOlder = "OBSOLETA"
+        BadgeUpToDate = "ACTUALIZADA"
+        BadgeUpdateAvailable = "ACTUALIZACIÓN DISPONIBLE"
+        BadgeAhead = "MÁS NUEVA"
+        BadgeChecking = "COMPROBANDO"
+        BadgeSystem = "SISTEMA"
+        BadgeNA = "N/D"
+        BadgeUnknown = "DESCONOCIDA"
+        BadgeReady = "LISTO"
+        BadgeQueued = "EN COLA"
+        BadgeExists = "EXISTE"
+        BadgeComplete = "COMPLETO"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "{0} apps encontradas"
+        StatusUpdatesAvail = "{0} actualización(es) disponible(s)"
+        StatusFetching = "[{0}/{1}] Obteniendo versiones de Store..."
+        StatusDoneSummary = "Hecho ({0} actualizadas, {1} actualizaciones, {2} N/D)"
+        StatusCheckComplete = "Comprobación de versiones de Store completada. {0} actualización(es) disponible(s)."
+        StatusInstFound = "{0} app(s) instalada(s) encontradas: obteniendo versiones de Store..."
+        StatusScanning = "Escaneando..."
+        SetGeneral = "GENERAL"
+        SetDownloads = "DESCARGAS"
+        SetInstall = "INSTALACIÓN"
+        SetAbout = "ACERCA DE"
+        SetUpdateLabel = "ACTUALIZACIÓN"
+        SetUpdateCheckBtn = "Comprobar"
+        SetUpdateNowBtn = "Actualizar"
+        TipCheckAppUpdate = "Buscar una versión más reciente en GitHub"
+        TipUpdateNow = "Descargar e instalar la última versión"
+        UpdateStatusIdle = "Versión actual: v{0}"
+        UpdateStatusChecking = "Buscando actualizaciones..."
+        UpdateStatusLatest = "Actualizado: v{0} es la última versión."
+        UpdateStatusNew = "Nueva versión disponible: v{0}"
+        UpdateStatusFailed = "Error al comprobar actualizaciones: {0}"
+        UpdateStatusNoRelease = "Aún no hay ninguna versión publicada en GitHub."
+        UpdateDownloading = "Descargando v{0}..."
+        UpdateStatusReady = "v{0} descargada: reinicia la app para aplicarla."
+        UpdateReadyTitle = "Actualización lista"
+        UpdateReadyMsg = "Se ha descargado la versión {0}. ¿Reiniciar la app ahora para aplicarla?"
+        UpdateAutoPromptMsg = "La versión {0} está disponible. ¿Descargarla e instalarla ahora?"
+        UpdateStatusDisabled = "Las comprobaciones de actualización están desactivadas en Ajustes."
+        SetUpdateChecksLabel = "Comprobación de actualizaciones"
+        SetUpdateChecksSub = "Buscar una nueva versión en GitHub al iniciar y preguntar antes de descargar"
+        SetLangLabel = "Idioma"
+        SetLangSub = "Idioma de la interfaz"
+        SetThemeLabel = "Tema"
+        SetThemeSub = "Elige entre 15 temas diferentes"
+        SetFontLabel = "Familia de fuente"
+        SetFontSub = "Elige la tipografía de la interfaz"
+        SetFontSizeLabel = "Tamaño de fuente"
+        SetFontSizeSub = "Ajusta la escala global del texto"
+        SetTextToneLabel = "Tono del color del texto"
+        SetTextToneSub = "Ajusta el contraste y la calidez del texto"
+        FontSizeSmall = "Pequeño"
+        FontSizeNormal = "Normal"
+        FontSizeLarge = "Grande"
+        FontSizeXLarge = "Muy grande"
+        TextToneDefault = "Predeterminado del tema"
+        TextToneHighContrast = "Alto contraste"
+        TextToneSoftWarm = "Suave / Cálido"
+        TextToneCoolCrisp = "Frío / Nítido"
+        TextToneAccent = "Tinte de acento"
+        SetWaveLabel = "Superposición de fondo"
+        SetWaveSub = "Elige un sutil efecto visual de fondo"
+        SetAnimLabel = "Animación de carga"
+        SetAnimSub = "Estilo del indicador durante los escaneos de Instaladas / Winget"
+        AnimSpinner = "Spinner (giratorio)"
+        AnimDots = "Puntos (rebotando)"
+        AnimProgress = "Barra de progreso"
+        AnimNone = "Ninguna (solo texto)"
+        SetViewLabel = "Vista de apps predeterminada"
+        SetViewSub = "Diseño de lista o cuadrícula (tarjetas) para las pestañas Instaladas y Winget"
+        ViewList = "Lista"
+        ViewGrid = "Cuadrícula (tarjetas)"
+        OverlayNone = "Ninguna"
+        OverlayWave = "Onda"
+        OverlayGrid = "Cuadrícula"
+        SetDlFolderLabel = "Carpeta de descargas predeterminada"
+        SetArchLabel = "Arquitectura"
+        SetArchSub = "Arquitectura de paquete predeterminada"
+        SetRingLabel = "Anillo predeterminado"
+        SetRingSub = "Anillo de versión de Store"
+        SetForceReinstallLabel = "Forzar reinstalación"
+        SetForceReinstallSub = "Eliminar la versión existente antes de instalar (reinstalar siempre)"
+        SetDeleteAfterInstallLabel = "Eliminar tras instalar"
+        SetDeleteAfterInstallSub = "Eliminar el archivo del paquete descargado tras una instalación correcta"
+        SetAutoInstallLabel = "Instalación automática tras descargar"
+        SetAutoInstallSub = "Iniciar la instalación automáticamente al terminar la descarga"
+        SetShowInstallPopupLabel = "Mostrar resultado de instalación"
+        SetShowInstallPopupSub = "Mostrar el diálogo Aceptar / Abrir app al terminar la instalación"
+        SetApplyBtn = "Aplicar ajustes"
+        SetRuntimeLabel = "ENTORNO"
+        SetTargetOSLabel = "SO DESTINO"
+        DlgOK = "Aceptar"
+        DlgCancel = "Cancelar"
+        DlgYes = "Sí"
+        DlgNo = "No"
+        BtnChangeDlFolder = "Cambiar"
+        DlOverallProgress = "PROGRESO GENERAL"
+        DlSpeed = "VELOCIDAD"
+        DlETA = "TIEMPO RESTANTE"
+        DlQueued = "EN COLA"
+        DlInstallerLog = "REGISTRO DEL INSTALADOR"
+        DlNoActivity = "Aún no hay actividad."
+        ColTime = "Hora"
+        ColResult = "Resultado"
+        BtnCancel = "✕ Cancelar"
+        BtnCancelDownload = "Cancelar descarga"
+        BtnCancelling = "Cancelando..."
+        PhUrl = "Pega URL de Store, ID de producto o PackageFamilyName"
+        PhInstSearch = "Filtrar apps instaladas..."
+        HistoryEmpty = "Aún no hay historial. Los paquetes instalados o descargados aparecerán aquí."
+        DlEmpty = "No se han encontrado paquetes descargados. Obtén y descarga paquetes desde la pestaña Obtener paquetes."
+        StatusUpdateQueue = "Actualización {0}/{1}: obteniendo {2}..."
+        StatusUpdateQueueDone = "Cola de actualizaciones completada: {0}/{1} actualizadas correctamente"
+        StatusUpdateQueueFinished = "Cola de actualizaciones finalizada."
+        StatusUpdateQueueProcessed = "Actualizadas correctamente: {0} de {1}"
+        UpdateQueueTitle = "Actualizaciones completadas"
+        UpdateQueueConfirmMsg = "¿Poner {0} app(s) en cola para actualizar desde la pestaña Obtener?"
+        UpdateQueueConfirmSub = "Cada app se obtendrá, descargará e instalará en secuencia."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Actualizar seleccionadas"
+        NoSelectionTitle = "Sin selección"
+        NoSelectionMsg = "No hay apps seleccionadas. Marca primero las casillas junto a las apps marcadas como $([char]0x00AB){0}$([char]0x00BB)."
+        NoSelectionUninstall = "No hay apps seleccionadas. Marca primero las casillas junto a las apps que quieres eliminar."
+        AdminTitle = "Se recomiendan privilegios de administrador"
+        AdminMsgUpdate = "Eliminar para TODOS los usuarios requiere administrador.`n`nSin derechos de administrador solo se eliminará la instalación del usuario actual."
+        AdminContinue = "¿Continuar de todos modos?"
+        AdminMsgInstall = "La instalación funciona mejor como administrador.`n`nSin derechos de administrador solo funcionará la instalación para el $([char]0x00AB)usuario actual$([char]0x00BB)."
+        UninstallTitle = "Desinstalar aplicación"
+        UninstallMsg = "$([char]0x00AB){0}$([char]0x00BB) se eliminará completamente de tu equipo."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Desinstalar seleccionadas"
+        UninstallSelectedMsg = "¿Desinstalar {0} app(s)? Esta acción no se puede deshacer."
+        UninstallResultTitle = "Resultado de la desinstalación"
+        UninstallResultMsg = "Desinstalación completada."
+        UninstallSuccess = "Correcto: {0}"
+        UninstallFailed = "Fallido: {0}"
+        InstallResultTitle = "Resultado de la instalación"
+        InstallResultSuccess = "Se han instalado correctamente {0} paquete(s)."
+        InstallResultIssues = "La instalación se completó con incidencias."
+        InstallResultDetails = "Correcto: {0}`nFallido: {1}`n`nConsulta la lista para más detalles."
+        MissingDepsTitle = "Dependencias faltantes"
+        MissingDepsMsg = "El paquete $([char]0x00AB){0}$([char]0x00BB) requiere dependencias que faltan. ¿Instalar de todos modos?"
+        NoPackagesTitle = "Sin paquetes"
+        NoPackagesMsg = "No se han encontrado paquetes instalables."
+        NoPackagesDetails = "Se buscó .appx / .msix / .appxbundle / .msixbundle / .exe / .msi en:`n{0}"
+        FileInfoTitle = "Información del archivo"
+        FileInfoMsg = "Detalles del paquete:"
+        SelectVerMsg = "Elige otra versión de este paquete entre los resultados obtenidos."
+        DlFolderNotFound = "Carpeta de descargas no encontrada: {0}"
+        BtnRetryFailed = "Reintentar fallidos"
+        RetryAttempt = "Reintento {0}/{1}"
+        RetryWait = "Esperando {0} s..."
+        TipFetch = "Obtener la lista de paquetes de Microsoft Store (Intro)"
+        TipSelectAll = "Marcar todos los paquetes de la lista"
+        TipDeselectAll = "Desmarcar todos los paquetes"
+        TipDownloadAll = "Seleccionar todo e iniciar la descarga"
+        TipBrowse = "Buscar archivos de paquete .appx/.msix locales"
+        TipReset = "Borrar todos los resultados y cancelar las operaciones activas"
+        TipDownload = "Descargar los paquetes marcados a la carpeta de descargas"
+        TipInstall = "Instalar los paquetes descargados en este equipo"
+        TipOpenFolder = "Abrir la carpeta de descargas en el Explorador"
+        TipCancel = "Cancelar la operación actual de obtención, descarga o instalación"
+        TipRescan = "Volver a escanear las apps instaladas y actualizar las versiones de Store"
+        TipUpdateSelected = "Actualizar las apps marcadas que tengan una versión de Store más reciente"
+        TipUninstallSelected = "Desinstalar del equipo las apps marcadas"
+        TipViewGrid = "Cambiar a la vista de cuadrícula (tarjetas)"
+        TipViewList = "Cambiar a la vista de lista"
+        TipExportList = "Exportar la lista de apps instaladas a CSV o JSON"
+        TipSelectAllInst = "Marcar o desmarcar todas las apps instaladas"
+        TipShowSystem = "Incluir componentes del sistema de Windows en la lista"
+        TipTheme = "Cambiar al siguiente tema"
+        TipThemeNext = "Cambiar al tema {0}"
+        TipMinimize = "Minimizar"
+        TipMaximize = "Maximizar"
+        TipRestore = "Restaurar"
+        TipClose = "Cerrar"
+        TipRetryFailed = "Reintentar la descarga de paquetes que fallaron antes"
+        TipLang = "Cambiar idioma (clic para ir rotando)"
+        TipCmbPackage = "Escribe o elige un PackageFamilyName, ID de producto o URL de Store"
+        TipCmbArch = "Selecciona la arquitectura de procesador del paquete a obtener"
+        TipCmbRing = "Selecciona el canal de versión de Store (Retail = estable)"
+        TipTxtUrl = "Pega aquí una URL de Microsoft Store o un ID de producto"
+        TipInstalledSearch = "Escribe para filtrar por nombre la lista de apps instaladas"
+        WingetSearchPh = "Buscar paquetes instalados..."
+        WingetRefresh = "⟳ Actualizar"
+        WingetShowUpdates = "Mostrar solo actualizaciones"
+        WingetAllUsers = "Ámbito todos los usuarios"
+        WingetSelectAll = "Seleccionar todo"
+        WingetDeselectAll = "Deseleccionar todo"
+        WingetUpdateSel = "⬆ Actualizar seleccionados"
+        WingetUpgradeAll = "Actualizar todo"
+        WingetChecking = "Comprobando winget..."
+        WingetReady = "Listo: pulsa Actualizar para cargar los paquetes"
+        WingetNotFound = "winget no encontrado. Instala App Installer desde Store."
+        WingetNotAvail = "winget no disponible."
+        WingetRunning = "Ejecutando winget list..."
+        WingetLoadingSub = "Escaneando paquetes instalados: puede tardar unos segundos"
+        WingetError = "Error: no se pudo obtener la salida de winget."
+        WingetLoaded = "{0} paquetes cargados"
+        WingetLoadedUpd = "{0} paquetes cargados: {1} actualización(es) disponible(s)"
+        WingetNoPackages = "No hay paquetes cargados: pulsa primero Actualizar"
+        WingetUpdating = "[{0}/{1}] Actualizando..."
+        WingetInstalling = "Instalando..."
+        WingetDownloading = "Descargando..."
+        WingetVerifying = "Verificando..."
+        WingetDone = "Hecho: {0} correctos"
+        WingetDoneFail = "Hecho: {0} correctos, {1} fallidos"
+        WingetCount = "{0} / {1} paquetes ({2} seleccionados)"
+        WingetCountUpd = "{0} / {1} paquetes ({2} seleccionados): {3} actualización(es)"
+        WingetTipRefresh = "Recargar desde winget los paquetes instalados"
+        WingetTipShowUpd = "Mostrar solo paquetes con actualización disponible"
+        WingetTipAllUsers = "Aplicar operaciones a todos los usuarios (requiere admin)"
+        WingetTipSelectAll = "Seleccionar todos los paquetes visibles"
+        WingetTipDeselectAll = "Deseleccionar todos los paquetes"
+        WingetTipUpdateSel = "Actualizar los paquetes seleccionados"
+        WingetTipUpgradeAll = "Actualizar todos los paquetes con actualización disponible"
+        PageWingetSub = "Gestiona paquetes y actualizaciones de Winget instalados"
+        WingetBadgeUpdate = "↑ Actualización disponible"
+        WingetBadgeDone = "Actualizado ✓"
+        WingetBadgeUpToDate = "✓ Actualizado"
+        WingetHideUpdate = "Ocultar actualización"
+        WingetShowUpdate = "Mostrar actualización de nuevo"
+        WingetBadgeHidden = "— Oculto"
+        InstHideApp = "Ocultar app"
+        BadgeDownloaded = "DESCARGADO"
+        BadgeFailed = "FALLIDO"
+        BadgeInstalled = "INSTALADO"
+        BadgeMainApp = "APP PRINCIPAL"
+        BadgeDependency = "DEPENDENCIA"
+        BadgeUninstalled = "DESINSTALADO"
+        PhFetchFilter = "Filtrar resultados..."
+        ChkHideOlder = "Ocultar anteriores"
+        FetchEmpty = "No hay paquetes cargados. Selecciona una app o pega una URL de Microsoft Store arriba y pulsa Obtener."
+        TipFetchFilter = "Filtrar los paquetes obtenidos por nombre, versión o estado"
+        TipHideOlder = "Ocultar de la lista las versiones anteriores/obsoletas"
+        ChkUpdatesOnly = "Solo actualizaciones"
+        TipUpdatesOnly = "Mostrar solo apps con una actualización de Store disponible"
+        TipClearSearch = "Borrar búsqueda"
+        TipInstMore = "Más acciones"
+        TipInstCancel = "Cancelar la operación activa de escaneo, actualización o desinstalación"
+        TipInstRing = "Selecciona el canal de versión de Store para comprobar actualizaciones"
+        InstalledEmpty = "Ninguna app instalada coincide con el filtro actual."
+        CtxInstUpdateOne = "Actualizar esta app"
+        CtxInstCopyStoreVer = "Copiar versión de Store"
+        CtxInstToggleCheck = "Seleccionar / Deseleccionar"
+        CtxInstExportList = "Exportar lista..."
+        CtxInstSelectUpdatable = "Seleccionar solo actualizables"
+        CtxInstRestoreHidden = "Restaurar apps ocultas"
+        CtxInstCopyPfns = "Copiar PFN seleccionados"
+        WingetAllSources = "Todos"
+        WingetEmpty = "Ningún paquete de Winget coincide con el filtro actual."
+        WingetMissingAction = "Ir a Ajustes → Actualizar Winget"
+        WingetUacPrompt = "Se requiere aprobación de administrador (UAC) para licenciar winget.`n`nAprueba el aviso de seguridad de Windows que aparecerá a continuación."
+        TipWingetSource = "Filtrar paquetes por origen (Todos / winget / msstore)"
+        TipWingetMore = "Más acciones de Winget"
+        TipWingetCancel = "Cancelar la operación activa de Winget"
+        CtxWingetUpgradeOne = "Actualizar paquete"
+        CtxWingetUninstall = "Desinstalar..."
+        CtxWingetInfo = "Información del paquete..."
+        CtxWingetCopyId = "Copiar ID"
+        CtxWingetCopyName = "Copiar nombre"
+        CtxWingetCopyVer = "Copiar versión"
+        CtxWingetCopyCmd = "Copiar comando de actualización"
+        CtxWingetSelectUpdatable = "Seleccionar solo actualizables"
+        CtxWingetExport = "Exportar lista..."
+        CtxWingetRestoreHidden = "Restaurar actualizaciones ocultas"
+        BtnDlRefresh = "Actualizar"
+        BtnDlOpenFolder = "Abrir carpeta"
+        BtnDlCleanPart = "Limpiar archivos .part"
+        BtnDlClear = "Vaciar"
+        BtnLogCopy = "Copiar registro"
+        BtnLogClear = "Borrar registro"
+        BtnCardInstall = "Instalar"
+        BtnCardOpen = "Carpeta"
+        BtnCardDelete = "Eliminar"
+        DlFilesHdr = "ARCHIVOS"
+        DlTotalSizeHdr = "TAMAÑO TOTAL"
+        DlFolderHdr = "DESCARGADOS"
+        TipDlRefresh = "Actualizar la lista de archivos descargados"
+        TipDlOpenFolder = "Abrir la carpeta de descargas en el Explorador"
+        TipDlCleanPart = "Eliminar descargas .part incompletas"
+        TipLogCopy = "Copiar el registro del instalador al portapapeles"
+        TipLogClear = "Borrar la salida del registro del instalador"
+        PhHistorySearch = "Buscar en el historial..."
+        HistFilterAll = "Todo"
+        HistFilterDownloaded = "Descargado"
+        HistFilterInstalled = "Instalado"
+        HistFilterFailed = "Fallido"
+        HistFilterUninstalled = "Desinstalado"
+        BtnHistoryExport = "Exportar"
+        BtnHistoryClear = "Vaciar"
+        TipHistorySearch = "Filtrar entradas del historial por nombre de paquete o resultado"
+        TipHistoryFilter = "Filtrar el historial por resultado de la acción"
+        TipHistoryExport = "Exportar el historial a CSV o JSON"
+        TipHistoryClear = "Borrar todas las entradas del historial"
+        CtxHistCopyName = "Copiar nombre del paquete"
+        CtxHistCopyDetails = "Copiar detalles"
+        CtxHistFetchAgain = "Volver a obtener"
+        CtxHistRemove = "Eliminar entrada"
+        SetWingetHdr = "HERRAMIENTAS DE WINGET"
+        SetWingetUpdate = "Actualizar Winget"
+        SetWingetUpdateSub = "Actualiza Winget (App Installer) a la última versión para evitar errores de hash"
+        SetWingetUpdateBtn = "⬆ Actualizar"
+        SetWingetVersion = "Versión instalada"
+        SetWingetCheckBtn = "↻ Comprobar"
+        SetWingetChecking = "⟳ Comprobando..."
+        SetWingetNotFound = "No encontrado"
+        SetWingetError = "Error"
+        SetWingetUpdating = "Actualizando..."
+        SetWingetStep1Start = "⟳ Paso 1/4: iniciando..."
+        SetWingetStep1 = "⟳ Paso 1/4: probando actualización desde el origen winget..."
+        SetWingetStep2 = "⟳ Paso 2/4: probando el origen msstore..."
+        SetWingetStep3 = "⟳ Paso 3/4: probando el ID de producto de Store..."
+        SetWingetStep4 = "⟳ Paso 4/4: descargando la última versión desde GitHub..."
+        SetWingetStep1Of1 = "⟳ Paso 1/1: descargando la última versión desde GitHub..."
+        SetWingetNotInstalledGh = "⟳ Winget no está instalado: instalando desde GitHub..."
+        SetWingetSuccess = "✔ Winget actualizado correctamente. Reinicia la app."
+        SetWingetSuccessStore = "✔ Winget (msstore) actualizado. Reinicia la app."
+        SetWingetSuccessGh = "✔ Winget {0} instalado/actualizado desde GitHub. Reinicia la app."
+        SetWingetFailBundle = "✘ No se encontró ningún .msixbundle en la última versión de GitHub."
+        SetWingetFailGh = "✘ Error en la instalación desde GitHub: {0}"
+        SetWingetFailManual = "✘ Instala o actualiza App Installer manualmente desde Microsoft Store."
+        SetWingetInstalling = "⟳ Descarga completa, instalando el paquete..."
+        SetWingetDownloading = "Descargando"
+        SetWingetRepair = "Reparar Winget"
+        SetWingetRepairSub = "Vuelve a registrar App Installer y repara el PATH del usuario para que winget funcione en CMD y PowerShell"
+        SetWingetRepairBtn = "⚙ Reparar"
+        SetWingetRepairing = "⟳ Reparando winget..."
+        SetWingetRepairDone = "✔ Reparación de Winget finalizada: {0}"
+        SetWingetRepairFail = "✘ Error al reparar Winget: {0}"
+        SetWingetRepairStep1 = "⟳ Paso 1/3: volviendo a registrar App Installer..."
+        SetWingetRepairStep2 = "⟳ Paso 2/3: reparando el PATH del usuario..."
+        SetWingetRepairStep3 = "⟳ Paso 3/3: verificando winget..."
+        SetWingetAutoRepair = "Reparación automática de Winget"
+        SetWingetAutoRepairSub = "Vuelve a registrar App Installer y corrige el PATH automáticamente cuando winget falla o no está"
+        TipAutoRepairWinget = "Ejecutar automáticamente la reparación de winget al iniciar cuando winget no se encuentra o falla"
+        BtnOpenDlFolderShort = "Abrir"
+        BtnOpenSettingsFolder = "Carpeta de ajustes"
+        BtnResetSettings = "Restablecer valores"
+        BtnRestoreHidden = "Restaurar ocultas"
+        BtnRestoreHiddenCount = "Restaurar ocultas ({0})"
+        SettingsSavedMsg = "✓ Ajustes guardados"
+        ResetSettingsTitle = "Restablecer ajustes"
+        ResetSettingsMsg = "¿Restablecer todos los ajustes de la aplicación a sus valores predeterminados?"
+        RestoreHiddenDone = "Se han restaurado {0} elemento(s) oculto(s)."
+        RestoreHiddenNone = "No hay apps ni actualizaciones ocultas que restaurar."
+        TipSetLang = "Cambiar el idioma de la interfaz"
+        TipSetTheme = "Elegir el tema de color de la aplicación"
+        TipSetOverlay = "Elegir una sutil superposición de patrón de fondo"
+        TipSetDlFolder = "Elegir la carpeta predeterminada para los paquetes descargados"
+        TipSetOpenDlFolder = "Abrir la carpeta de descargas actual en el Explorador"
+        TipSetArch = "Arquitectura de CPU de destino predeterminada para consultas de Store"
+        TipSetRing = "Canal de versión predeterminado de Microsoft Store"
+        TipSetForceReinstall = "Desinstalar la app existente antes de reinstalar"
+        TipSetDeleteAfterInstall = "Eliminar los archivos del paquete tras una instalación correcta"
+        TipOpenSettingsFolder = "Abrir la carpeta que contiene settings.json"
+        TipResetSettings = "Restaurar todas las preferencias a los valores de fábrica"
+        TipRestoreHidden = "Volver a mostrar todas las apps y actualizaciones de Winget ocultas"
+        TipUpdateWinget = "Actualizar o instalar Winget (App Installer)"
+        TipCheckWinget = "Comprobar la versión de Winget instalada"
+        TipRepairWinget = "Volver a registrar App Installer, corregir el PATH del usuario y verificar que winget funciona en cualquier terminal"
+        TipNavFetch = "Obtener y descargar paquetes de Microsoft Store (Ctrl+1)"
+        TipNavInstalled = "Gestionar apps y actualizaciones de Store instaladas (Ctrl+2)"
+        TipNavWinget = "Gestionar paquetes y actualizaciones de Winget (Ctrl+3)"
+        TipNavDownloads = "Ver archivos de paquete descargados y el registro del instalador (Ctrl+4)"
+        TipNavHistory = "Ver el historial reciente de descargas e instalaciones (Ctrl+5)"
+        TipNavSettings = "Configurar apariencia, carpetas y herramientas (Ctrl+6)"
+        SelectVerTitle = "Seleccionar versión"
+        SelectVerSub = "Elige una versión del paquete para {0}:"
+        SelectVerColType = "Tipo"
+        SelectVerColArch = "Arq."
+        SelectVerApply = "Seleccionar"
+        SelectVerNoAlt = "No se han encontrado otras versiones de este paquete en los resultados actuales."
+        CopiedToClipboard = "Copiado: {0}"
+        CopyFailed = "Error al copiar al portapapeles: {0}"
+        DownloadAllConfirmTitle = "Descargar todos los paquetes"
+        DownloadAllConfirmMsg = "Esta lista incluye {0} versión(es) anterior(es). Pulsa Sí para descargar Última + dependencias ({1} elemento(s)), o No para descargar TODOS los {2} elemento(s)."
+        DlCleanPartDone = "Se han eliminado {0} archivo(s) .part incompleto(s)."
+        DlCleanPartNone = "No se han encontrado archivos .part incompletos."
+        DlCardDeleteTitle = "Eliminar archivo descargado"
+        DlCardDeleteMsg = "¿Eliminar permanentemente $([char]0x00AB){0}$([char]0x00BB)?"
+        DlCardDeleted = "Eliminado: {0}"
+        TipDlClear = "Eliminar todos los archivos de las carpetas de descargas y vaciar la lista"
+        DlClearTitle = "Vaciar descargas"
+        DlClearMsg = "¿Eliminar permanentemente los {0} archivo(s) de la(s) carpeta(s) de descargas? No se puede deshacer."
+        DlCleared = "Se han eliminado {0} archivo(s) de la(s) carpeta(s) de descargas."
+        DlClearEmpty = "No se han encontrado archivos en la(s) carpeta(s) de descargas."
+        DlClearBusy = "Hay una descarga en curso. Espera por favor."
+        HistoryClearTitle = "Vaciar historial"
+        HistoryClearMsg = "¿Borrar todas las entradas del historial? No se puede deshacer."
+        HistoryCleared = "Historial vaciado."
+        HistoryExportTitle = "Exportar historial"
+        HistoryNoData = "No hay entradas del historial para exportar."
+        WingetUpgradeAllTitle = "Actualizar todos los paquetes"
+        WingetUpgradeAllMsg = "¿Actualizar los {0} paquete(s) con actualizaciones disponibles?"
+        WingetUninstallTitle = "Desinstalar paquete de Winget"
+        WingetUninstallMsg = "¿Desinstalar $([char]0x00AB){0}$([char]0x00BB) ({1})?"
+        WingetUninstalling = "Desinstalando {0}..."
+        WingetUninstallOk = "Desinstalado: {0}"
+        WingetUninstallFail = "Error al desinstalar {0}: {1}"
+        WingetInfoTitle = "Información del paquete"
+        WingetInfoLoading = "Cargando información de {0}..."
+        WingetExportTitle = "Exportar paquetes de Winget"
+        WingetExportNoData = "No hay paquetes de Winget para exportar."
+        WingetHideDone = "Actualización oculta para $([char]0x00AB){0}$([char]0x00BB)."
+        WingetUnhideDone = "Visibilidad de la actualización restaurada para $([char]0x00AB){0}$([char]0x00BB)."
+        WingetHashFailHint = "Hash incorrecto: falló el reintento sin admin. Actualiza Winget desde Ajustes → Actualizar Winget."
+        StoreOpenFailed = "No se pudo abrir Microsoft Store: {0}"
+        BrowseAddedMsg = "{0} archivo(s) añadido(s): {1} app(s), {2} dependencia(s)"
+        FetchFoundMsg = "{0} paquete(s) encontrado(s) [arq={1}, anillo={2}]"
+        FetchNoArchMsg = "No se han encontrado paquetes para la arquitectura $([char]0x00AB){0}$([char]0x00BB). Prueba x64, ARM64 u otra arquitectura."
+        EasterEggTitle = "¡Sorpresa! Has encontrado el secreto."
+        EasterEggSub = "Haz clic en cualquier lugar para cerrar"
+        DlReadyMsg = "{0}/{1} archivo(s) listo(s) -> {2}"
+        DlDoneMsg = "{0}/{1} descargado(s) -> {2}"
+        DlDoneFailMsg = "{0}/{1} descargado(s), {2} fallido(s) -> {3}"
+        DlCancelledMsg = "Descarga cancelada ({0}/{1} completados)."
+        OpCancelledMsg = "Operación cancelada."
+        ScanCancelledMsg = "Escaneo cancelado."
+        UninstallCancelledMsg = "Desinstalación cancelada ({0} eliminados)."
+        RingChangedHint = "Anillo cambiado a {0}: pulsa Volver a escanear para actualizar las versiones de Store."
+        InstNoUpdatable = "No hay apps actualizables en la lista actual."
+        InstSelectedUpdatable = "Se han seleccionado {0} app(s) actualizable(s)."
+        InstNoSelectedPfns = "No hay apps seleccionadas para copiar PFN."
+        InstCopiedPfns = "{0} PFN copiados al portapapeles."
+        WgSelectedUpdatable = "Se han seleccionado {0} paquete(s) actualizable(s)."
+        WgNoUpdatable = "No hay paquetes actualizables en la lista actual."
+        NoDownloadableSel = "No se han seleccionado paquetes web descargables."
+        BtnOpenInstalledApp = "Abrir app"
+        TipOpenInstalledApp = "Iniciar la aplicación instalada"
+        CtxLaunchApp = "Abrir app instalada"
+        LaunchAppFailed = "No se pudo iniciar {0}: {1}"
+        DlCompleteTitle = "Descarga completada"
+        DlCompleteDlgMsg = "{0}/{1} paquete(s) descargados correctamente."
+        DlReadyDlgMsg = "Los {0}/{1} paquete(s) ya están descargados y listos."
+        DlCompleteFailTitle = "Descarga completada con incidencias"
+        DlCompleteFailDlgMsg = "{0}/{1} paquete(s) descargados, {2} fallidos."
+        DlCompleteFolderInfo = "Carpeta: {0}"
+        BtnInstallNow = "Instalar ahora"
+        PkgTitleLatest = "App"
+        PkgTitleDep = "Dependencias"
+        PkgTitleOld = "Versiones anteriores"
+        SettingsApplied = "Ajustes aplicados."
+        RgEmptyResponse = "rg-adguard devolvió una respuesta vacía. Comprueba la URL/red."
+        RgNoPackages = "rg-adguard no encontró paquetes para esta URL/anillo. Prueba otro anillo o verifica la URL."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "min"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "MB/s"
+        NoFailedRetry = "No hay elementos fallidos que reintentar."
+        InstallingProgressFmt = "Instalando ({0}/{1}): {2} · {3}%"
+        InstallerErrorPrefix = "Error del instalador"
+        InstallFailedPrefix = "Error de instalación"
+        RemovingLegacyFmt = "Eliminando la versión antigua: {0}"
+        StoreServicesStoppedMsg = "Algunos servicios necesarios para Microsoft Store están detenidos:`n`n{0}`n`n¿Iniciarlos automáticamente antes de continuar?"
+        RequiresBuildFmt = "Requiere build {0} (actual: {1})"
+        UnknownErrorHex = "Error desconocido ({0})"
+        WingetBatchCancelledSome = "Cancelado. {0} paquete(s) actualizados."
+        WingetBatchCancelled = "Actualización cancelada."
+    }
+    FR = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Obtenir des paquets"
+        NavInstalled = "Installées"
+        NavDownloads = "Téléchargements"
+        NavSettings = "Paramètres"
+        NavHistory = "Historique"
+        NavWinget = "Winget"
+        PageFetch = "Interroger les paquets Store"
+        PageFetchSub = "Collez une URL Microsoft Store, un ID de produit ou un nom de famille de paquets"
+        PageInstalled = "Applications installées"
+        PageInstSub = "Paquets MSIX / APPX installés localement"
+        PageDownloads = "Téléchargements"
+        PageDlSub = "Fichiers de paquets téléchargés précédemment"
+        PageSettings = "Paramètres"
+        PageSetSub = "Préférences et valeurs par défaut de l$([char]0x2019)application"
+        PageHistory = "Historique"
+        PageHistSub = "Historique récent des récupérations et installations"
+        LblUrl = "URL Microsoft Store ou ID de produit (facultatif)"
+        LblFieldPackage = "Nom du paquet / ID de produit"
+        LblFieldArch = "Architecture"
+        LblFieldRing = "Anneau de version"
+        BtnFetch = "Récupérer"
+        BtnSelectAll = "Tout sélectionner"
+        BtnDeselectAll = "Tout désélectionner"
+        BtnDownloadAll = "Tout télécharger"
+        BtnBrowse = "Ajouter un fichier local"
+        BtnReset = "Réinitialiser"
+        BtnDownload = "Télécharger"
+        BtnInstall = "Installer"
+        BtnOpenFolder = "Ouvrir le dossier de téléchargement"
+        StatusReady = "Prêt"
+        StatusFetch = "Récupération des informations du paquet..."
+        StatusNoUrl = "Veuillez saisir une URL ou un ID de produit."
+        BtnLang = "FR"
+        FetchHint = "Collez un nom d$([char]0x2019)application, un ID de produit (9N…), un PackageFamilyName ou un lien apps.microsoft.com"
+        PhSearchCapsule = "Nom du paquet, ID de produit ou lien Store..."
+        LblDepsHdr = "Dépendances"
+        PaidWarnTitle = "Paquet Microsoft Store payant ({0})"
+        PaidWarnTitleNoPrice = "Paquet Microsoft Store payant"
+        PaidWarnBody = "Cette application est répertoriée comme payante dans le Microsoft Store. Sans licence achetée sur votre compte Microsoft, son lancement après installation échouera avec l$([char]0x2019)erreur 0x803F8001. Si une version de bureau gratuite existe, installez-la depuis l$([char]0x2019)onglet Winget ou le site web du développeur."
+        PaidWarnTrialNote = " (Une fiche d$([char]0x2019)essai gratuit ne licence pas le paquet complet.)"
+        BtnOpenStoreShort = "Ouvrir le Store"
+        PaidDlgTitle = "Application Microsoft Store payante"
+        PaidDlgMsgDownload = "$([char]0x00AB) {0} $([char]0x00BB) semble être une application Microsoft Store payante{1}. Voulez-vous quand même la télécharger ?"
+        PaidDlgMsgInstall = "$([char]0x00AB) {0} $([char]0x00BB) semble être une application Microsoft Store payante{1}. Voulez-vous quand même l$([char]0x2019)installer ?"
+        PaidDlgDetails = "L$([char]0x2019)installation locale (sideloading) d$([char]0x2019)un paquet MSIX/APPX payant ne contourne pas la licence Microsoft Store. Si votre compte ne possède pas cette application, Windows bloquera le lancement avec l$([char]0x2019)erreur 0x803F8001. Consultez l$([char]0x2019)onglet Winget ou le site officiel si un programme d$([char]0x2019)installation de bureau gratuit est disponible."
+        StatusCheckingPaid = "Vérification du prix/de la licence Microsoft Store..."
+        StatusPaidCancelled = "Téléchargement annulé (application Microsoft Store payante)."
+        LblDepsSummary = "{0} paquets · {1}"
+        LblDepsSummary1 = "{0} paquet · {1}"
+        BtnDepsRemoveAll = "Tout désélectionner"
+        BtnDepsSelectAll = "Tout sélectionner"
+        LblOlderSummary = "Versions plus anciennes ({0}) · {1}"
+        BtnOlderShow = "Afficher"
+        BtnOlderHide = "Masquer"
+        LblSelectedFmt = "{0} sélectionnés"
+        LblConn = "Connecté"
+        BtnUninstallSelected = "Désinstaller la sélection"
+        BtnUpdateSelected = "Mettre à jour la sélection"
+        BtnRescan = "Relancer l$([char]0x2019)analyse"
+        BtnExportList = "Exporter la liste"
+        ExportDialogTitle = "Exporter la liste des applications installées"
+        ExportFilterCsv = "Fichiers CSV (*.csv)|*.csv"
+        ExportFilterJson = "Fichiers JSON (*.json)|*.json"
+        ExportSuccess = "{0} applications exportées vers : {1}"
+        ExportError = "Échec de l$([char]0x2019)exportation : {0}"
+        ExportNoData = "Aucune donnée d$([char]0x2019)application à exporter. Lancez d$([char]0x2019)abord une analyse."
+        ChkSelectAllInst = "Tout sélectionner"
+        ChkShowSystemApps = "Afficher les applications système"
+        LblRing = "Anneau :"
+        LblInstall = "Installation :"
+        RadAllUsers = "Tous les utilisateurs"
+        RadCurrentUser = "Utilisateur actuel"
+        ColApplication = "Application"
+        ColInstalled = "Version installée"
+        ColStore = "Version Store"
+        ColAvailable = "Disponible"
+        ColSource = "Source"
+        ColStatus = "État"
+        ColVersion = "Version"
+        ColSize = "Taille"
+        ColPackage = "Paquet"
+        CtxCopyName = "Copier le nom du fichier"
+        CtxCopyVersion = "Copier la version"
+        CtxCopyUrl = "Copier l$([char]0x2019)URL de téléchargement"
+        CtxCopyStoreId = "Copier l$([char]0x2019)ID Store"
+        CtxSelectVer = "Sélectionner une version..."
+        CtxFileInfo = "Informations sur le fichier..."
+        CtxOpenUrl = "Ouvrir l$([char]0x2019)URL dans le navigateur"
+        CtxOpenStore = "Ouvrir dans le Microsoft Store"
+        CtxOpenFolder = "Ouvrir le dossier de téléchargement"
+        CtxRetryDl = "Réessayer le téléchargement"
+        CtxToggle = "Sélectionner / Désélectionner"
+        CtxInstUninstall = "Désinstaller l$([char]0x2019)application"
+        CtxInstCopyPfn = "Copier PackageFamilyName"
+        CtxInstCopyName = "Copier le nom"
+        CtxInstCopyVer = "Copier la version installée"
+        CtxInstOpenStore = "Ouvrir dans le Microsoft Store"
+        CtxInstOpenFolder = "Ouvrir le dossier d$([char]0x2019)installation"
+        BadgeLatest = "DERNIÈRE"
+        BadgeDep = "DEP"
+        BadgeOlder = "OBSOLÈTE"
+        BadgeUpToDate = "À JOUR"
+        BadgeUpdateAvailable = "MISE À JOUR DISPONIBLE"
+        BadgeAhead = "PLUS RÉCENTE"
+        BadgeChecking = "VÉRIFICATION"
+        BadgeSystem = "SYSTÈME"
+        BadgeNA = "N/D"
+        BadgeUnknown = "INCONNU"
+        BadgeReady = "PRÊT"
+        BadgeQueued = "EN FILE"
+        BadgeExists = "EXISTE"
+        BadgeComplete = "TERMINÉ"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "{0} applications trouvées"
+        StatusUpdatesAvail = "{0} mise(s) à jour disponible(s)"
+        StatusFetching = "[{0}/{1}] Récupération des versions Store..."
+        StatusDoneSummary = "Terminé ({0} à jour, {1} mises à jour, {2} N/D)"
+        StatusCheckComplete = "Vérification des versions Store terminée. {0} mise(s) à jour disponible(s)."
+        StatusInstFound = "{0} application(s) installée(s) trouvée(s) - récupération des versions Store..."
+        StatusScanning = "Analyse..."
+        SetGeneral = "GÉNÉRAL"
+        SetDownloads = "TÉLÉCHARGEMENTS"
+        SetInstall = "INSTALLATION"
+        SetAbout = "À PROPOS"
+        SetUpdateLabel = "MISE À JOUR"
+        SetUpdateCheckBtn = "Vérifier"
+        SetUpdateNowBtn = "Mettre à jour"
+        TipCheckAppUpdate = "Rechercher une version plus récente sur GitHub"
+        TipUpdateNow = "Télécharger et installer la dernière version"
+        UpdateStatusIdle = "Version actuelle : v{0}"
+        UpdateStatusChecking = "Recherche de mises à jour..."
+        UpdateStatusLatest = "À jour — v{0} est la dernière version."
+        UpdateStatusNew = "Nouvelle version disponible : v{0}"
+        UpdateStatusFailed = "Échec de la recherche de mise à jour : {0}"
+        UpdateStatusNoRelease = "Aucune version publiée sur GitHub pour l$([char]0x2019)instant."
+        UpdateDownloading = "Téléchargement de v{0}..."
+        UpdateStatusReady = "v{0} téléchargée — redémarrez l$([char]0x2019)application pour l$([char]0x2019)appliquer."
+        UpdateReadyTitle = "Mise à jour prête"
+        UpdateReadyMsg = "La version {0} a été téléchargée. Redémarrer l$([char]0x2019)application maintenant pour l$([char]0x2019)appliquer ?"
+        UpdateAutoPromptMsg = "La version {0} est disponible. La télécharger et l$([char]0x2019)installer maintenant ?"
+        UpdateStatusDisabled = "La recherche de mises à jour est désactivée dans les paramètres."
+        SetUpdateChecksLabel = "Recherche de mises à jour"
+        SetUpdateChecksSub = "Rechercher une nouvelle version sur GitHub au démarrage et demander avant de télécharger"
+        SetLangLabel = "Langue"
+        SetLangSub = "Langue d$([char]0x2019)affichage de l$([char]0x2019)interface"
+        SetThemeLabel = "Thème"
+        SetThemeSub = "Choisir parmi 15 thèmes différents"
+        SetFontLabel = "Famille de police"
+        SetFontSub = "Choisir la police de l$([char]0x2019)interface"
+        SetFontSizeLabel = "Taille de police"
+        SetFontSizeSub = "Ajuster l$([char]0x2019)échelle globale du texte"
+        SetTextToneLabel = "Teinte du texte"
+        SetTextToneSub = "Ajuster finement le contraste et la chaleur du texte"
+        FontSizeSmall = "Petite"
+        FontSizeNormal = "Normale"
+        FontSizeLarge = "Grande"
+        FontSizeXLarge = "Très grande"
+        TextToneDefault = "Par défaut du thème"
+        TextToneHighContrast = "Contraste élevé"
+        TextToneSoftWarm = "Doux / Chaud"
+        TextToneCoolCrisp = "Froid / Net"
+        TextToneAccent = "Teinté d$([char]0x2019)accent"
+        SetWaveLabel = "Superposition d$([char]0x2019)arrière-plan"
+        SetWaveSub = "Choisir un effet visuel d$([char]0x2019)arrière-plan discret"
+        SetAnimLabel = "Animation de chargement"
+        SetAnimSub = "Style d$([char]0x2019)indicateur pendant les analyses Installées / Winget"
+        AnimSpinner = "Spinner (rotatif)"
+        AnimDots = "Points (rebondissants)"
+        AnimProgress = "Barre de progression"
+        AnimNone = "Aucune (texte seul)"
+        SetViewLabel = "Vue d$([char]0x2019)application par défaut"
+        SetViewSub = "Disposition liste ou grille (cartes) pour les onglets Installées et Winget"
+        ViewList = "Liste"
+        ViewGrid = "Grille (cartes)"
+        OverlayNone = "Aucune"
+        OverlayWave = "Vague"
+        OverlayGrid = "Grille"
+        SetDlFolderLabel = "Dossier de téléchargement par défaut"
+        SetArchLabel = "Architecture"
+        SetArchSub = "Architecture de paquet par défaut"
+        SetRingLabel = "Anneau par défaut"
+        SetRingSub = "Anneau de version Store"
+        SetForceReinstallLabel = "Forcer la réinstallation"
+        SetForceReinstallSub = "Supprimer la version existante avant l$([char]0x2019)installation (toujours réinstaller)"
+        SetDeleteAfterInstallLabel = "Supprimer après installation"
+        SetDeleteAfterInstallSub = "Supprimer le fichier de paquet téléchargé après une installation réussie"
+        SetAutoInstallLabel = "Installation auto après téléchargement"
+        SetAutoInstallSub = "Démarrer automatiquement l$([char]0x2019)installation dès la fin du téléchargement"
+        SetShowInstallPopupLabel = "Afficher le résultat d$([char]0x2019)installation"
+        SetShowInstallPopupSub = "Afficher la boîte de dialogue OK / Ouvrir l$([char]0x2019)application après l$([char]0x2019)installation"
+        SetApplyBtn = "Appliquer les paramètres"
+        SetRuntimeLabel = "ENVIRONNEMENT"
+        SetTargetOSLabel = "SYSTÈME CIBLE"
+        DlgOK = "OK"
+        DlgCancel = "Annuler"
+        DlgYes = "Oui"
+        DlgNo = "Non"
+        BtnChangeDlFolder = "Modifier"
+        DlOverallProgress = "PROGRESSION GLOBALE"
+        DlSpeed = "VITESSE"
+        DlETA = "TEMPS RESTANT"
+        DlQueued = "EN FILE"
+        DlInstallerLog = "JOURNAL DU PROGRAMME D$([char]0x2019)INSTALLATION"
+        DlNoActivity = "Aucune activité pour l$([char]0x2019)instant."
+        ColTime = "Heure"
+        ColResult = "Résultat"
+        BtnCancel = "✕ Annuler"
+        BtnCancelDownload = "Annuler le téléchargement"
+        BtnCancelling = "Annulation..."
+        PhUrl = "Collez une URL Store, un ID de produit ou un PackageFamilyName"
+        PhInstSearch = "Filtrer les applications installées..."
+        HistoryEmpty = "Aucun historique pour l$([char]0x2019)instant. Les paquets installés ou téléchargés apparaîtront ici."
+        DlEmpty = "Aucun paquet téléchargé trouvé. Récupérez et téléchargez des paquets depuis l$([char]0x2019)onglet Obtenir des paquets."
+        StatusUpdateQueue = "Mise à jour {0}/{1} : récupération de {2}..."
+        StatusUpdateQueueDone = "File de mises à jour terminée : {0}/{1} mises à jour avec succès"
+        StatusUpdateQueueFinished = "File de mises à jour terminée."
+        StatusUpdateQueueProcessed = "Mises à jour réussies : {0} sur {1}"
+        UpdateQueueTitle = "Mises à jour terminées"
+        UpdateQueueConfirmMsg = "Mettre {0} application(s) en file de mise à jour via l$([char]0x2019)onglet Récupérer ?"
+        UpdateQueueConfirmSub = "Chaque application sera récupérée, téléchargée et installée successivement."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Mettre à jour la sélection"
+        NoSelectionTitle = "Aucune sélection"
+        NoSelectionMsg = "Aucune application sélectionnée. Cochez d$([char]0x2019)abord les cases à côté des applications marquées $([char]0x00AB) {0} $([char]0x00BB)."
+        NoSelectionUninstall = "Aucune application sélectionnée. Cochez d$([char]0x2019)abord les cases à côté des applications à supprimer."
+        AdminTitle = "Droits d$([char]0x2019)administrateur recommandés"
+        AdminMsgUpdate = "La suppression pour TOUS les utilisateurs nécessite un administrateur.`n`nSans droits d$([char]0x2019)administrateur, seule l$([char]0x2019)installation de l$([char]0x2019)utilisateur actuel sera supprimée."
+        AdminContinue = "Continuer quand même ?"
+        AdminMsgInstall = "L$([char]0x2019)installation fonctionne mieux en administrateur.`n`nSans droits d$([char]0x2019)administrateur, seule l$([char]0x2019)installation pour l$([char]0x2019)$([char]0x00AB) utilisateur actuel $([char]0x00BB) fonctionnera."
+        UninstallTitle = "Désinstaller l$([char]0x2019)application"
+        UninstallMsg = "$([char]0x00AB) {0} $([char]0x00BB) sera complètement supprimé de votre ordinateur."
+        UninstallPFN = "PackageFamilyName : {0}"
+        UninstallSelectedTitle = "Désinstaller la sélection"
+        UninstallSelectedMsg = "Désinstaller {0} application(s) ? Cette action est irréversible."
+        UninstallResultTitle = "Résultat de la désinstallation"
+        UninstallResultMsg = "Désinstallation terminée."
+        UninstallSuccess = "Réussi : {0}"
+        UninstallFailed = "Échec : {0}"
+        InstallResultTitle = "Résultat de l$([char]0x2019)installation"
+        InstallResultSuccess = "{0} paquet(s) installé(s) avec succès."
+        InstallResultIssues = "Installation terminée avec des problèmes."
+        InstallResultDetails = "Réussi : {0}`nÉchec : {1}`n`nConsultez la liste pour les détails."
+        MissingDepsTitle = "Dépendances manquantes"
+        MissingDepsMsg = "Le paquet $([char]0x00AB) {0} $([char]0x00BB) nécessite des dépendances manquantes. Installer quand même ?"
+        NoPackagesTitle = "Aucun paquet"
+        NoPackagesMsg = "Aucun paquet installable trouvé."
+        NoPackagesDetails = "Recherche de .appx / .msix / .appxbundle / .msixbundle / .exe / .msi dans :`n{0}"
+        FileInfoTitle = "Informations sur le fichier"
+        FileInfoMsg = "Détails du paquet :"
+        SelectVerMsg = "Choisissez une autre version de ce paquet parmi les résultats récupérés."
+        DlFolderNotFound = "Dossier de téléchargement introuvable : {0}"
+        BtnRetryFailed = "Réessayer les échecs"
+        RetryAttempt = "Nouvelle tentative {0}/{1}"
+        RetryWait = "Attente de {0} s..."
+        TipFetch = "Récupérer la liste des paquets depuis le Microsoft Store (Entrée)"
+        TipSelectAll = "Cocher tous les paquets de la liste"
+        TipDeselectAll = "Décocher tous les paquets"
+        TipDownloadAll = "Tout sélectionner et démarrer le téléchargement"
+        TipBrowse = "Parcourir des fichiers de paquets .appx/.msix locaux"
+        TipReset = "Effacer tous les résultats et annuler les opérations en cours"
+        TipDownload = "Télécharger les paquets cochés dans le dossier de téléchargement"
+        TipInstall = "Installer les paquets téléchargés sur ce PC"
+        TipOpenFolder = "Ouvrir le dossier de téléchargement dans l$([char]0x2019)Explorateur"
+        TipCancel = "Annuler l$([char]0x2019)opération en cours de récupération, téléchargement ou installation"
+        TipRescan = "Réanalyser les applications installées et actualiser les versions Store"
+        TipUpdateSelected = "Mettre à jour les applications cochées ayant une version Store plus récente"
+        TipUninstallSelected = "Désinstaller de ce PC les applications cochées"
+        TipViewGrid = "Passer à la vue grille (cartes)"
+        TipViewList = "Passer à la vue liste"
+        TipExportList = "Exporter la liste des applications installées en CSV ou JSON"
+        TipSelectAllInst = "Cocher ou décocher toutes les applications installées"
+        TipShowSystem = "Inclure les composants système Windows dans la liste"
+        TipTheme = "Passer au thème suivant"
+        TipThemeNext = "Passer au thème {0}"
+        TipMinimize = "Réduire"
+        TipMaximize = "Agrandir"
+        TipRestore = "Restaurer"
+        TipClose = "Fermer"
+        TipRetryFailed = "Réessayer le téléchargement des paquets qui ont échoué"
+        TipLang = "Changer de langue (cliquer pour faire défiler)"
+        TipCmbPackage = "Saisir ou choisir un PackageFamilyName, un ID de produit ou une URL Store"
+        TipCmbArch = "Sélectionner l$([char]0x2019)architecture du processeur du paquet à récupérer"
+        TipCmbRing = "Sélectionner le canal de version Store (Retail = stable)"
+        TipTxtUrl = "Collez ici une URL Microsoft Store ou un ID de produit"
+        TipInstalledSearch = "Saisir pour filtrer la liste des applications installées par nom"
+        WingetSearchPh = "Rechercher des paquets installés..."
+        WingetRefresh = "⟳ Actualiser"
+        WingetShowUpdates = "Afficher uniquement les mises à jour"
+        WingetAllUsers = "Portée tous les utilisateurs"
+        WingetSelectAll = "Tout sélectionner"
+        WingetDeselectAll = "Tout désélectionner"
+        WingetUpdateSel = "⬆ Mettre à jour la sélection"
+        WingetUpgradeAll = "Tout mettre à jour"
+        WingetChecking = "Vérification de winget..."
+        WingetReady = "Prêt — cliquez sur Actualiser pour charger les paquets"
+        WingetNotFound = "winget introuvable. Installez App Installer depuis le Store."
+        WingetNotAvail = "winget indisponible."
+        WingetRunning = "Exécution de winget list..."
+        WingetLoadingSub = "Analyse des paquets installés — cela peut prendre quelques secondes"
+        WingetError = "Erreur : impossible d$([char]0x2019)obtenir la sortie de winget."
+        WingetLoaded = "{0} paquets chargés"
+        WingetLoadedUpd = "{0} paquets chargés — {1} mise(s) à jour disponible(s)"
+        WingetNoPackages = "Aucun paquet chargé — cliquez d$([char]0x2019)abord sur Actualiser"
+        WingetUpdating = "[{0}/{1}] Mise à jour..."
+        WingetInstalling = "Installation..."
+        WingetDownloading = "Téléchargement..."
+        WingetVerifying = "Vérification..."
+        WingetDone = "Terminé : {0} réussi(s)"
+        WingetDoneFail = "Terminé : {0} réussi(s), {1} échoué(s)"
+        WingetCount = "{0} / {1} paquets ({2} sélectionnés)"
+        WingetCountUpd = "{0} / {1} paquets ({2} sélectionnés) — {3} mise(s) à jour"
+        WingetTipRefresh = "Recharger les paquets installés depuis winget"
+        WingetTipShowUpd = "Afficher uniquement les paquets ayant une mise à jour disponible"
+        WingetTipAllUsers = "Appliquer les opérations à tous les utilisateurs (admin requis)"
+        WingetTipSelectAll = "Sélectionner tous les paquets visibles"
+        WingetTipDeselectAll = "Désélectionner tous les paquets"
+        WingetTipUpdateSel = "Mettre à jour les paquets sélectionnés"
+        WingetTipUpgradeAll = "Mettre à jour tous les paquets ayant une mise à jour disponible"
+        PageWingetSub = "Gérer les paquets Winget installés et les mises à jour"
+        WingetBadgeUpdate = "↑ Mise à jour disponible"
+        WingetBadgeDone = "Mis à jour ✓"
+        WingetBadgeUpToDate = "✓ À jour"
+        WingetHideUpdate = "Masquer la mise à jour"
+        WingetShowUpdate = "Réafficher la mise à jour"
+        WingetBadgeHidden = "— Masqué"
+        InstHideApp = "Masquer l$([char]0x2019)application"
+        BadgeDownloaded = "TÉLÉCHARGÉ"
+        BadgeFailed = "ÉCHEC"
+        BadgeInstalled = "INSTALLÉ"
+        BadgeMainApp = "APPLICATION PRINCIPALE"
+        BadgeDependency = "DÉPENDANCE"
+        BadgeUninstalled = "DÉSINSTALLÉ"
+        PhFetchFilter = "Filtrer les résultats..."
+        ChkHideOlder = "Masquer les anciennes"
+        FetchEmpty = "Aucun paquet chargé. Sélectionnez une application ou collez une URL Microsoft Store ci-dessus, puis cliquez sur Récupérer."
+        TipFetchFilter = "Filtrer les paquets récupérés par nom, version ou état"
+        TipHideOlder = "Masquer de la liste les versions anciennes/obsolètes"
+        ChkUpdatesOnly = "Mises à jour uniquement"
+        TipUpdatesOnly = "Afficher uniquement les applications ayant une mise à jour Store disponible"
+        TipClearSearch = "Effacer la recherche"
+        TipInstMore = "Plus d$([char]0x2019)actions"
+        TipInstCancel = "Annuler l$([char]0x2019)opération active d$([char]0x2019)analyse, de mise à jour ou de désinstallation"
+        TipInstRing = "Sélectionner le canal de version Store pour les recherches de mises à jour"
+        InstalledEmpty = "Aucune application installée ne correspond au filtre actuel."
+        CtxInstUpdateOne = "Mettre à jour cette application"
+        CtxInstCopyStoreVer = "Copier la version Store"
+        CtxInstToggleCheck = "Sélectionner / Désélectionner"
+        CtxInstExportList = "Exporter la liste..."
+        CtxInstSelectUpdatable = "Sélectionner les actualisables uniquement"
+        CtxInstRestoreHidden = "Restaurer les applications masquées"
+        CtxInstCopyPfns = "Copier les PFN sélectionnés"
+        WingetAllSources = "Toutes"
+        WingetEmpty = "Aucun paquet Winget ne correspond au filtre actuel."
+        WingetMissingAction = "Aller à Paramètres → Mettre à jour Winget"
+        WingetUacPrompt = "Une approbation administrateur (UAC) est requise pour licencier winget.`n`nVeuillez approuver l$([char]0x2019)invite de sécurité Windows qui va apparaître."
+        TipWingetSource = "Filtrer les paquets par source (Toutes / winget / msstore)"
+        TipWingetMore = "Plus d$([char]0x2019)actions Winget"
+        TipWingetCancel = "Annuler l$([char]0x2019)opération Winget active"
+        CtxWingetUpgradeOne = "Mettre à jour le paquet"
+        CtxWingetUninstall = "Désinstaller..."
+        CtxWingetInfo = "Informations sur le paquet..."
+        CtxWingetCopyId = "Copier l$([char]0x2019)ID"
+        CtxWingetCopyName = "Copier le nom"
+        CtxWingetCopyVer = "Copier la version"
+        CtxWingetCopyCmd = "Copier la commande de mise à jour"
+        CtxWingetSelectUpdatable = "Sélectionner les actualisables uniquement"
+        CtxWingetExport = "Exporter la liste..."
+        CtxWingetRestoreHidden = "Restaurer les mises à jour masquées"
+        BtnDlRefresh = "Actualiser"
+        BtnDlOpenFolder = "Ouvrir le dossier"
+        BtnDlCleanPart = "Nettoyer les fichiers .part"
+        BtnDlClear = "Vider"
+        BtnLogCopy = "Copier le journal"
+        BtnLogClear = "Effacer le journal"
+        BtnCardInstall = "Installer"
+        BtnCardOpen = "Dossier"
+        BtnCardDelete = "Supprimer"
+        DlFilesHdr = "FICHIERS"
+        DlTotalSizeHdr = "TAILLE TOTALE"
+        DlFolderHdr = "TÉLÉCHARGÉS"
+        TipDlRefresh = "Actualiser la liste des fichiers téléchargés"
+        TipDlOpenFolder = "Ouvrir le dossier de téléchargement dans l$([char]0x2019)Explorateur"
+        TipDlCleanPart = "Supprimer les téléchargements .part incomplets"
+        TipLogCopy = "Copier le journal du programme d$([char]0x2019)installation dans le presse-papiers"
+        TipLogClear = "Effacer la sortie du journal du programme d$([char]0x2019)installation"
+        PhHistorySearch = "Rechercher dans l$([char]0x2019)historique..."
+        HistFilterAll = "Tout"
+        HistFilterDownloaded = "Téléchargé"
+        HistFilterInstalled = "Installé"
+        HistFilterFailed = "Échec"
+        HistFilterUninstalled = "Désinstallé"
+        BtnHistoryExport = "Exporter"
+        BtnHistoryClear = "Vider"
+        TipHistorySearch = "Filtrer les entrées d$([char]0x2019)historique par nom de paquet ou résultat"
+        TipHistoryFilter = "Filtrer l$([char]0x2019)historique par résultat d$([char]0x2019)action"
+        TipHistoryExport = "Exporter l$([char]0x2019)historique en CSV ou JSON"
+        TipHistoryClear = "Supprimer toutes les entrées d$([char]0x2019)historique"
+        CtxHistCopyName = "Copier le nom du paquet"
+        CtxHistCopyDetails = "Copier les détails"
+        CtxHistFetchAgain = "Récupérer à nouveau"
+        CtxHistRemove = "Supprimer l$([char]0x2019)entrée"
+        SetWingetHdr = "OUTILS WINGET"
+        SetWingetUpdate = "Mettre à jour Winget"
+        SetWingetUpdateSub = "Mettre à jour Winget (App Installer) vers la dernière version pour éviter les erreurs d$([char]0x2019)empreinte"
+        SetWingetUpdateBtn = "⬆ Mettre à jour"
+        SetWingetVersion = "Version installée"
+        SetWingetCheckBtn = "↻ Vérifier"
+        SetWingetChecking = "⟳ Vérification..."
+        SetWingetNotFound = "Introuvable"
+        SetWingetError = "Erreur"
+        SetWingetUpdating = "Mise à jour..."
+        SetWingetStep1Start = "⟳ Étape 1/4 — démarrage..."
+        SetWingetStep1 = "⟳ Étape 1/4 — tentative de mise à niveau depuis la source winget..."
+        SetWingetStep2 = "⟳ Étape 2/4 — tentative via la source msstore..."
+        SetWingetStep3 = "⟳ Étape 3/4 — tentative via l$([char]0x2019)ID de produit Store..."
+        SetWingetStep4 = "⟳ Étape 4/4 — téléchargement de la dernière version depuis GitHub..."
+        SetWingetStep1Of1 = "⟳ Étape 1/1 — téléchargement de la dernière version depuis GitHub..."
+        SetWingetNotInstalledGh = "⟳ Winget n$([char]0x2019)est pas installé — installation depuis GitHub..."
+        SetWingetSuccess = "✔ Winget mis à jour avec succès ! Veuillez redémarrer l$([char]0x2019)application."
+        SetWingetSuccessStore = "✔ Winget (msstore) mis à jour ! Veuillez redémarrer l$([char]0x2019)application."
+        SetWingetSuccessGh = "✔ Winget {0} installé/mis à jour depuis GitHub ! Veuillez redémarrer l$([char]0x2019)application."
+        SetWingetFailBundle = "✘ Aucun .msixbundle trouvé dans la dernière version GitHub."
+        SetWingetFailGh = "✘ Échec de l$([char]0x2019)installation GitHub : {0}"
+        SetWingetFailManual = "✘ Veuillez installer/mettre à jour App Installer manuellement depuis le Microsoft Store."
+        SetWingetInstalling = "⟳ Téléchargement terminé, installation du paquet..."
+        SetWingetDownloading = "Téléchargement"
+        SetWingetRepair = "Réparer Winget"
+        SetWingetRepairSub = "Réenregistrer App Installer et réparer le PATH utilisateur pour que winget fonctionne dans CMD et PowerShell"
+        SetWingetRepairBtn = "⚙ Réparer"
+        SetWingetRepairing = "⟳ Réparation de winget..."
+        SetWingetRepairDone = "✔ Réparation de Winget terminée — {0}"
+        SetWingetRepairFail = "✘ Échec de la réparation de Winget : {0}"
+        SetWingetRepairStep1 = "⟳ Étape 1/3 — réenregistrement d$([char]0x2019)App Installer..."
+        SetWingetRepairStep2 = "⟳ Étape 2/3 — réparation du PATH utilisateur..."
+        SetWingetRepairStep3 = "⟳ Étape 3/3 — vérification de winget..."
+        SetWingetAutoRepair = "Réparation automatique de Winget"
+        SetWingetAutoRepairSub = "Réenregistrer App Installer et corriger le PATH automatiquement lorsque winget est cassé ou absent"
+        TipAutoRepairWinget = "Exécuter automatiquement la réparation de winget au démarrage lorsque winget est introuvable ou échoue"
+        BtnOpenDlFolderShort = "Ouvrir"
+        BtnOpenSettingsFolder = "Dossier des paramètres"
+        BtnResetSettings = "Rétablir les valeurs par défaut"
+        BtnRestoreHidden = "Restaurer les masqués"
+        BtnRestoreHiddenCount = "Restaurer les masqués ({0})"
+        SettingsSavedMsg = "✓ Paramètres enregistrés"
+        ResetSettingsTitle = "Réinitialiser les paramètres"
+        ResetSettingsMsg = "Réinitialiser tous les paramètres de l$([char]0x2019)application à leurs valeurs par défaut ?"
+        RestoreHiddenDone = "{0} élément(s) masqué(s) restauré(s)."
+        RestoreHiddenNone = "Aucune application ni mise à jour masquée à restaurer."
+        TipSetLang = "Changer la langue de l$([char]0x2019)interface"
+        TipSetTheme = "Choisir le thème de couleur de l$([char]0x2019)application"
+        TipSetOverlay = "Choisir une superposition de motif d$([char]0x2019)arrière-plan discrète"
+        TipSetDlFolder = "Choisir le dossier par défaut des paquets téléchargés"
+        TipSetOpenDlFolder = "Ouvrir le dossier de téléchargement actuel dans l$([char]0x2019)Explorateur"
+        TipSetArch = "Architecture CPU cible par défaut pour les requêtes Store"
+        TipSetRing = "Canal de version Microsoft Store par défaut"
+        TipSetForceReinstall = "Désinstaller l$([char]0x2019)application existante avant de réinstaller"
+        TipSetDeleteAfterInstall = "Supprimer les fichiers de paquet après une installation réussie"
+        TipOpenSettingsFolder = "Ouvrir le dossier contenant settings.json"
+        TipResetSettings = "Rétablir toutes les préférences aux valeurs d$([char]0x2019)usine"
+        TipRestoreHidden = "Réafficher toutes les applications et mises à jour Winget masquées"
+        TipUpdateWinget = "Mettre à jour ou installer Winget (App Installer)"
+        TipCheckWinget = "Vérifier la version de Winget actuellement installée"
+        TipRepairWinget = "Réenregistrer App Installer, corriger le PATH utilisateur et vérifier que winget fonctionne dans chaque terminal"
+        TipNavFetch = "Récupérer et télécharger des paquets Microsoft Store (Ctrl+1)"
+        TipNavInstalled = "Gérer les applications et mises à jour Store installées (Ctrl+2)"
+        TipNavWinget = "Gérer les paquets et mises à jour Winget (Ctrl+3)"
+        TipNavDownloads = "Afficher les fichiers de paquets téléchargés et le journal d$([char]0x2019)installation (Ctrl+4)"
+        TipNavHistory = "Afficher l$([char]0x2019)historique récent des téléchargements et installations (Ctrl+5)"
+        TipNavSettings = "Configurer l$([char]0x2019)apparence, les dossiers et les outils (Ctrl+6)"
+        SelectVerTitle = "Sélectionner une version"
+        SelectVerSub = "Choisissez une version du paquet pour {0} :"
+        SelectVerColType = "Type"
+        SelectVerColArch = "Arch."
+        SelectVerApply = "Sélectionner"
+        SelectVerNoAlt = "Aucune autre version trouvée pour ce paquet dans les résultats actuels."
+        CopiedToClipboard = "Copié : {0}"
+        CopyFailed = "Échec de la copie dans le presse-papiers : {0}"
+        DownloadAllConfirmTitle = "Télécharger tous les paquets"
+        DownloadAllConfirmMsg = "Cette liste contient {0} version(s) plus ancienne(s). Cliquez sur Oui pour télécharger Dernière + dépendances ({1} élément(s)), ou sur Non pour télécharger TOUS les {2} élément(s)."
+        DlCleanPartDone = "{0} fichier(s) .part incomplet(s) supprimé(s)."
+        DlCleanPartNone = "Aucun fichier .part incomplet trouvé."
+        DlCardDeleteTitle = "Supprimer le fichier téléchargé"
+        DlCardDeleteMsg = "Supprimer définitivement $([char]0x00AB) {0} $([char]0x00BB) ?"
+        DlCardDeleted = "Supprimé : {0}"
+        TipDlClear = "Supprimer tous les fichiers des dossiers de téléchargement et vider la liste"
+        DlClearTitle = "Vider les téléchargements"
+        DlClearMsg = "Supprimer définitivement les {0} fichier(s) des dossiers de téléchargement ? Action irréversible."
+        DlCleared = "{0} fichier(s) supprimé(s) des dossiers de téléchargement."
+        DlClearEmpty = "Aucun fichier trouvé dans les dossiers de téléchargement."
+        DlClearBusy = "Un téléchargement est en cours. Veuillez patienter."
+        HistoryClearTitle = "Vider l$([char]0x2019)historique"
+        HistoryClearMsg = "Supprimer toutes les entrées d$([char]0x2019)historique ? Action irréversible."
+        HistoryCleared = "Historique vidé."
+        HistoryExportTitle = "Exporter l$([char]0x2019)historique"
+        HistoryNoData = "Aucune entrée d$([char]0x2019)historique à exporter."
+        WingetUpgradeAllTitle = "Mettre à jour tous les paquets"
+        WingetUpgradeAllMsg = "Mettre à jour les {0} paquet(s) ayant des mises à jour disponibles ?"
+        WingetUninstallTitle = "Désinstaller le paquet Winget"
+        WingetUninstallMsg = "Désinstaller $([char]0x00AB) {0} $([char]0x00BB) ({1}) ?"
+        WingetUninstalling = "Désinstallation de {0}..."
+        WingetUninstallOk = "Désinstallé : {0}"
+        WingetUninstallFail = "Échec de la désinstallation de {0} : {1}"
+        WingetInfoTitle = "Informations sur le paquet"
+        WingetInfoLoading = "Chargement des informations de {0}..."
+        WingetExportTitle = "Exporter les paquets Winget"
+        WingetExportNoData = "Aucun paquet Winget à exporter."
+        WingetHideDone = "Mise à jour masquée pour $([char]0x00AB) {0} $([char]0x00BB)."
+        WingetUnhideDone = "Visibilité de la mise à jour restaurée pour $([char]0x00AB) {0} $([char]0x00BB)."
+        WingetHashFailHint = "Empreinte incorrecte : la nouvelle tentative sans admin a échoué. Mettez à jour Winget via Paramètres → Mettre à jour Winget."
+        StoreOpenFailed = "Impossible d$([char]0x2019)ouvrir le Microsoft Store : {0}"
+        BrowseAddedMsg = "{0} fichier(s) ajouté(s) : {1} application(s), {2} dépendance(s)"
+        FetchFoundMsg = "{0} paquet(s) trouvé(s) [arch={1}, anneau={2}]"
+        FetchNoArchMsg = "Aucun paquet trouvé pour l$([char]0x2019)architecture $([char]0x00AB) {0} $([char]0x00BB). Essayez x64, ARM64 ou une autre architecture."
+        EasterEggTitle = "Surprise ! Vous avez trouvé le secret."
+        EasterEggSub = "Cliquez n$([char]0x2019)importe où pour fermer"
+        DlReadyMsg = "{0}/{1} fichier(s) prêt(s) -> {2}"
+        DlDoneMsg = "{0}/{1} téléchargé(s) -> {2}"
+        DlDoneFailMsg = "{0}/{1} téléchargé(s), {2} échoué(s) -> {3}"
+        DlCancelledMsg = "Téléchargement annulé ({0}/{1} terminés)."
+        OpCancelledMsg = "Opération annulée."
+        ScanCancelledMsg = "Analyse annulée."
+        UninstallCancelledMsg = "Désinstallation annulée ({0} supprimés)."
+        RingChangedHint = "Anneau changé pour {0} — cliquez sur Relancer l$([char]0x2019)analyse pour actualiser les versions Store."
+        InstNoUpdatable = "Aucune application actualisable dans la liste actuelle."
+        InstSelectedUpdatable = "{0} application(s) actualisable(s) sélectionnée(s)."
+        InstNoSelectedPfns = "Aucune application sélectionnée pour copier les PFN."
+        InstCopiedPfns = "{0} PFN copiés dans le presse-papiers."
+        WgSelectedUpdatable = "{0} paquet(s) actualisable(s) sélectionné(s)."
+        WgNoUpdatable = "Aucun paquet actualisable dans la liste actuelle."
+        NoDownloadableSel = "Aucun paquet web téléchargeable sélectionné."
+        BtnOpenInstalledApp = "Ouvrir l$([char]0x2019)application"
+        TipOpenInstalledApp = "Lancer l$([char]0x2019)application installée"
+        CtxLaunchApp = "Ouvrir l$([char]0x2019)application installée"
+        LaunchAppFailed = "Impossible de lancer {0} : {1}"
+        DlCompleteTitle = "Téléchargement terminé"
+        DlCompleteDlgMsg = "{0}/{1} paquet(s) téléchargé(s) avec succès."
+        DlReadyDlgMsg = "Les {0}/{1} paquet(s) sont déjà téléchargés et prêts."
+        DlCompleteFailTitle = "Téléchargement terminé avec des problèmes"
+        DlCompleteFailDlgMsg = "{0}/{1} paquet(s) téléchargé(s), {2} échoué(s)."
+        DlCompleteFolderInfo = "Dossier : {0}"
+        BtnInstallNow = "Installer maintenant"
+        PkgTitleLatest = "Application"
+        PkgTitleDep = "Dépendances"
+        PkgTitleOld = "Versions plus anciennes"
+        SettingsApplied = "Paramètres appliqués."
+        RgEmptyResponse = "rg-adguard a renvoyé une réponse vide. Vérifiez l$([char]0x2019)URL/le réseau."
+        RgNoPackages = "rg-adguard n$([char]0x2019)a trouvé aucun paquet pour cette URL/cet anneau. Essayez un autre anneau ou vérifiez l$([char]0x2019)URL."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "min"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "Mo/s"
+        NoFailedRetry = "Aucun élément en échec à réessayer."
+        InstallingProgressFmt = "Installation ({0}/{1}) : {2} · {3} %"
+        InstallerErrorPrefix = "Erreur du programme d$([char]0x2019)installation"
+        InstallFailedPrefix = "Échec de l$([char]0x2019)installation"
+        RemovingLegacyFmt = "Suppression de l$([char]0x2019)ancienne version : {0}"
+        StoreServicesStoppedMsg = "Certains services requis par le Microsoft Store sont arrêtés :`n`n{0}`n`nLes démarrer automatiquement avant de continuer ?"
+        RequiresBuildFmt = "Build {0} requis (actuel : {1})"
+        UnknownErrorHex = "Erreur inconnue ({0})"
+        WingetBatchCancelledSome = "Annulé. {0} paquet(s) mis à jour."
+        WingetBatchCancelled = "Mise à jour annulée."
+    }
+    IT = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Ottieni pacchetti"
+        NavInstalled = "Installate"
+        NavDownloads = "Download"
+        NavSettings = "Impostazioni"
+        NavHistory = "Cronologia"
+        NavWinget = "Winget"
+        PageFetch = "Interroga i pacchetti dello Store"
+        PageFetchSub = "Incolla un URL di Microsoft Store, un ID prodotto o un nome di famiglia di pacchetti"
+        PageInstalled = "App installate"
+        PageInstSub = "Pacchetti MSIX / APPX installati localmente"
+        PageDownloads = "Download"
+        PageDlSub = "File di pacchetto scaricati in precedenza"
+        PageSettings = "Impostazioni"
+        PageSetSub = "Preferenze e valori predefiniti dell$([char]0x2019)app"
+        PageHistory = "Cronologia"
+        PageHistSub = "Cronologia recente di recuperi e installazioni"
+        LblUrl = "URL di Microsoft Store o ID prodotto (facoltativo)"
+        LblFieldPackage = "Nome del pacchetto / ID prodotto"
+        LblFieldArch = "Architettura"
+        LblFieldRing = "Canale di rilascio"
+        BtnFetch = "Recupera"
+        BtnSelectAll = "Seleziona tutto"
+        BtnDeselectAll = "Deseleziona tutto"
+        BtnDownloadAll = "Scarica tutto"
+        BtnBrowse = "Aggiungi file locale"
+        BtnReset = "Reimposta"
+        BtnDownload = "Scarica"
+        BtnInstall = "Installa"
+        BtnOpenFolder = "Apri cartella download"
+        StatusReady = "Pronto"
+        StatusFetch = "Recupero delle informazioni sul pacchetto..."
+        StatusNoUrl = "Inserisci un URL o un ID prodotto."
+        BtnLang = "IT"
+        FetchHint = "Incolla il nome di un$([char]0x2019)app, un ID prodotto (9N…), un PackageFamilyName o un link apps.microsoft.com"
+        PhSearchCapsule = "Nome pacchetto, ID prodotto o link Store..."
+        LblDepsHdr = "Dipendenze"
+        PaidWarnTitle = "Pacchetto Microsoft Store a pagamento ({0})"
+        PaidWarnTitleNoPrice = "Pacchetto Microsoft Store a pagamento"
+        PaidWarnBody = "Questa app è elencata come a pagamento nel Microsoft Store. Senza una licenza acquistata sul tuo account Microsoft, l$([char]0x2019)avvio dopo l$([char]0x2019)installazione non riuscirà con l$([char]0x2019)errore 0x803F8001. Se esiste una versione desktop gratuita, installala dalla scheda Winget o dal sito dello sviluppatore."
+        PaidWarnTrialNote = " (Una scheda di prova gratuita non concede la licenza del pacchetto completo.)"
+        BtnOpenStoreShort = "Apri Store"
+        PaidDlgTitle = "App Microsoft Store a pagamento"
+        PaidDlgMsgDownload = "$([char]0x00AB){0}$([char]0x00BB) sembra essere un$([char]0x2019)app Microsoft Store a pagamento{1}. Scaricarla comunque?"
+        PaidDlgMsgInstall = "$([char]0x00AB){0}$([char]0x00BB) sembra essere un$([char]0x2019)app Microsoft Store a pagamento{1}. Installarla comunque?"
+        PaidDlgDetails = "L$([char]0x2019)installazione locale (sideloading) di un pacchetto MSIX/APPX a pagamento non aggira la licenza del Microsoft Store. Se il tuo account non possiede questa app, Windows bloccherà l$([char]0x2019)avvio con l$([char]0x2019)errore 0x803F8001. Controlla la scheda Winget o il sito ufficiale se è disponibile un programma di installazione desktop gratuito."
+        StatusCheckingPaid = "Verifica del prezzo/della licenza Microsoft Store in corso..."
+        StatusPaidCancelled = "Download annullato (app Microsoft Store a pagamento)."
+        LblDepsSummary = "{0} pacchetti · {1}"
+        LblDepsSummary1 = "{0} pacchetto · {1}"
+        BtnDepsRemoveAll = "Deseleziona tutto"
+        BtnDepsSelectAll = "Seleziona tutto"
+        LblOlderSummary = "Versioni precedenti ({0}) · {1}"
+        BtnOlderShow = "Mostra"
+        BtnOlderHide = "Nascondi"
+        LblSelectedFmt = "{0} selezionati"
+        LblConn = "Connesso"
+        BtnUninstallSelected = "Disinstalla selezionati"
+        BtnUpdateSelected = "Aggiorna selezionati"
+        BtnRescan = "Ripeti analisi"
+        BtnExportList = "Esporta elenco"
+        ExportDialogTitle = "Esporta elenco app installate"
+        ExportFilterCsv = "File CSV (*.csv)|*.csv"
+        ExportFilterJson = "File JSON (*.json)|*.json"
+        ExportSuccess = "{0} app esportate in: {1}"
+        ExportError = "Esportazione non riuscita: {0}"
+        ExportNoData = "Nessun dato app da esportare. Esegui prima un$([char]0x2019)analisi."
+        ChkSelectAllInst = "Seleziona tutto"
+        ChkShowSystemApps = "Mostra app di sistema"
+        LblRing = "Canale:"
+        LblInstall = "Installazione:"
+        RadAllUsers = "Tutti gli utenti"
+        RadCurrentUser = "Utente corrente"
+        ColApplication = "Applicazione"
+        ColInstalled = "Versione installata"
+        ColStore = "Versione Store"
+        ColAvailable = "Disponibile"
+        ColSource = "Origine"
+        ColStatus = "Stato"
+        ColVersion = "Versione"
+        ColSize = "Dimensione"
+        ColPackage = "Pacchetto"
+        CtxCopyName = "Copia nome file"
+        CtxCopyVersion = "Copia versione"
+        CtxCopyUrl = "Copia URL di download"
+        CtxCopyStoreId = "Copia ID Store"
+        CtxSelectVer = "Seleziona versione..."
+        CtxFileInfo = "Informazioni file..."
+        CtxOpenUrl = "Apri URL nel browser"
+        CtxOpenStore = "Apri in Microsoft Store"
+        CtxOpenFolder = "Apri cartella download"
+        CtxRetryDl = "Riprova download"
+        CtxToggle = "Seleziona / deseleziona"
+        CtxInstUninstall = "Disinstalla app"
+        CtxInstCopyPfn = "Copia PackageFamilyName"
+        CtxInstCopyName = "Copia nome"
+        CtxInstCopyVer = "Copia versione installata"
+        CtxInstOpenStore = "Apri in Microsoft Store"
+        CtxInstOpenFolder = "Apri cartella di installazione"
+        BadgeLatest = "PIÙ RECENTE"
+        BadgeDep = "DEP"
+        BadgeOlder = "OBSOLETO"
+        BadgeUpToDate = "AGGIORNATO"
+        BadgeUpdateAvailable = "AGGIORNAMENTO DISPONIBILE"
+        BadgeAhead = "PIÙ NUOVO"
+        BadgeChecking = "CONTROLLO"
+        BadgeSystem = "SISTEMA"
+        BadgeNA = "N/D"
+        BadgeUnknown = "SCONOSCIUTO"
+        BadgeReady = "PRONTO"
+        BadgeQueued = "IN CODA"
+        BadgeExists = "ESISTE"
+        BadgeComplete = "COMPLETATO"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "{0} app trovate"
+        StatusUpdatesAvail = "{0} aggiornamento/i disponibile/i"
+        StatusFetching = "[{0}/{1}] Recupero versioni Store..."
+        StatusDoneSummary = "Completato ({0} aggiornati, {1} aggiornabili, {2} N/D)"
+        StatusCheckComplete = "Verifica versioni Store completata. {0} aggiornamento/i disponibile/i."
+        StatusInstFound = "{0} app installate trovate - recupero versioni Store..."
+        StatusScanning = "Analisi..."
+        SetGeneral = "GENERALE"
+        SetDownloads = "DOWNLOAD"
+        SetInstall = "INSTALLAZIONE"
+        SetAbout = "INFORMAZIONI"
+        SetUpdateLabel = "AGGIORNAMENTO"
+        SetUpdateCheckBtn = "Controlla"
+        SetUpdateNowBtn = "Aggiorna"
+        TipCheckAppUpdate = "Cerca una versione più recente su GitHub"
+        TipUpdateNow = "Scarica e installa l$([char]0x2019)ultima versione"
+        UpdateStatusIdle = "Versione attuale: v{0}"
+        UpdateStatusChecking = "Ricerca aggiornamenti..."
+        UpdateStatusLatest = "Aggiornato — v{0} è l$([char]0x2019)ultima versione."
+        UpdateStatusNew = "Nuova versione disponibile: v{0}"
+        UpdateStatusFailed = "Controllo aggiornamenti non riuscito: {0}"
+        UpdateStatusNoRelease = "Nessuna release pubblicata su GitHub al momento."
+        UpdateDownloading = "Download di v{0}..."
+        UpdateStatusReady = "v{0} scaricata — riavvia l$([char]0x2019)app per applicarla."
+        UpdateReadyTitle = "Aggiornamento pronto"
+        UpdateReadyMsg = "La versione {0} è stata scaricata. Riavviare l$([char]0x2019)app ora per applicarla?"
+        UpdateAutoPromptMsg = "La versione {0} è disponibile. Scaricarla e installarla ora?"
+        UpdateStatusDisabled = "Il controllo aggiornamenti è disattivato nelle impostazioni."
+        SetUpdateChecksLabel = "Controllo aggiornamenti"
+        SetUpdateChecksSub = "Cerca una nuova versione su GitHub all$([char]0x2019)avvio e chiedi conferma prima del download"
+        SetLangLabel = "Lingua"
+        SetLangSub = "Lingua dell$([char]0x2019)interfaccia"
+        SetThemeLabel = "Tema"
+        SetThemeSub = "Scegli tra 15 temi diversi"
+        SetFontLabel = "Famiglia di caratteri"
+        SetFontSub = "Scegli il carattere dell$([char]0x2019)interfaccia"
+        SetFontSizeLabel = "Dimensione carattere"
+        SetFontSizeSub = "Regola la scala globale del testo"
+        SetTextToneLabel = "Tonalità del testo"
+        SetTextToneSub = "Regola finemente contrasto e calore del testo"
+        FontSizeSmall = "Piccolo"
+        FontSizeNormal = "Normale"
+        FontSizeLarge = "Grande"
+        FontSizeXLarge = "Molto grande"
+        TextToneDefault = "Predefinito del tema"
+        TextToneHighContrast = "Contrasto elevato"
+        TextToneSoftWarm = "Morbido / Caldo"
+        TextToneCoolCrisp = "Freddo / Nitido"
+        TextToneAccent = "Tinta d$([char]0x2019)accento"
+        SetWaveLabel = "Sovrapposizione sfondo"
+        SetWaveSub = "Scegli un effetto visivo di sfondo discreto"
+        SetAnimLabel = "Animazione di caricamento"
+        SetAnimSub = "Stile indicatore durante le analisi Installate / Winget"
+        AnimSpinner = "Spinner (rotante)"
+        AnimDots = "Punti (rimbalzanti)"
+        AnimProgress = "Barra di avanzamento"
+        AnimNone = "Nessuna (solo testo)"
+        SetViewLabel = "Vista app predefinita"
+        SetViewSub = "Disposizione elenco o griglia (schede) per le schede Installate e Winget"
+        ViewList = "Elenco"
+        ViewGrid = "Griglia (schede)"
+        OverlayNone = "Nessuna"
+        OverlayWave = "Onda"
+        OverlayGrid = "Griglia"
+        SetDlFolderLabel = "Cartella download predefinita"
+        SetArchLabel = "Architettura"
+        SetArchSub = "Architettura pacchetto predefinita"
+        SetRingLabel = "Canale predefinito"
+        SetRingSub = "Canale di rilascio dello Store"
+        SetForceReinstallLabel = "Forza reinstallazione"
+        SetForceReinstallSub = "Rimuovi la versione esistente prima dell$([char]0x2019)installazione (reinstalla sempre)"
+        SetDeleteAfterInstallLabel = "Elimina dopo l$([char]0x2019)installazione"
+        SetDeleteAfterInstallSub = "Elimina il file di pacchetto scaricato dopo un$([char]0x2019)installazione riuscita"
+        SetAutoInstallLabel = "Installa automaticamente dopo il download"
+        SetAutoInstallSub = "Avvia automaticamente l$([char]0x2019)installazione al termine del download"
+        SetShowInstallPopupLabel = "Mostra esito installazione"
+        SetShowInstallPopupSub = "Mostra la finestra OK / Apri app dopo l$([char]0x2019)installazione"
+        SetApplyBtn = "Applica impostazioni"
+        SetRuntimeLabel = "AMBIENTE"
+        SetTargetOSLabel = "SISTEMA DI DESTINAZIONE"
+        DlgOK = "OK"
+        DlgCancel = "Annulla"
+        DlgYes = "Sì"
+        DlgNo = "No"
+        BtnChangeDlFolder = "Cambia"
+        DlOverallProgress = "AVANZAMENTO TOTALE"
+        DlSpeed = "VELOCITÀ"
+        DlETA = "TEMPO RIMANENTE"
+        DlQueued = "IN CODA"
+        DlInstallerLog = "LOG DEL PROGRAMMA DI INSTALLAZIONE"
+        DlNoActivity = "Nessuna attività al momento."
+        ColTime = "Ora"
+        ColResult = "Esito"
+        BtnCancel = "✕ Annulla"
+        BtnCancelDownload = "Annulla download"
+        BtnCancelling = "Annullamento..."
+        PhUrl = "Incolla un URL Store, un ID prodotto o un PackageFamilyName"
+        PhInstSearch = "Filtra le app installate..."
+        HistoryEmpty = "Nessuna cronologia. I pacchetti installati o scaricati appariranno qui."
+        DlEmpty = "Nessun pacchetto scaricato trovato. Recupera e scarica pacchetti dalla scheda Ottieni pacchetti."
+        StatusUpdateQueue = "Aggiornamento {0}/{1}: recupero di {2}..."
+        StatusUpdateQueueDone = "Coda aggiornamenti completata: {0}/{1} aggiornamenti riusciti"
+        StatusUpdateQueueFinished = "Coda aggiornamenti completata."
+        StatusUpdateQueueProcessed = "Aggiornamenti riusciti: {0} su {1}"
+        UpdateQueueTitle = "Aggiornamenti completati"
+        UpdateQueueConfirmMsg = "Mettere in coda {0} app per l$([char]0x2019)aggiornamento tramite la scheda Recupera?"
+        UpdateQueueConfirmSub = "Ogni app verrà recuperata, scaricata e installata in sequenza."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Aggiorna selezionati"
+        NoSelectionTitle = "Nessuna selezione"
+        NoSelectionMsg = "Nessuna app selezionata. Seleziona prima le caselle accanto alle app contrassegnate come $([char]0x00AB){0}$([char]0x00BB)."
+        NoSelectionUninstall = "Nessuna app selezionata. Seleziona prima le caselle accanto alle app da rimuovere."
+        AdminTitle = "Consigliati privilegi di amministratore"
+        AdminMsgUpdate = "La disinstallazione per TUTTI gli utenti richiede i privilegi di amministratore.`n`nSenza privilegi di amministratore verrà rimossa solo l$([char]0x2019)installazione dell$([char]0x2019)utente corrente."
+        AdminContinue = "Continuare comunque?"
+        AdminMsgInstall = "L$([char]0x2019)installazione funziona meglio come amministratore.`n`nSenza privilegi di amministratore funzionerà solo l$([char]0x2019)installazione per l$([char]0x2019)$([char]0x00AB)utente corrente$([char]0x00BB)."
+        UninstallTitle = "Disinstalla app"
+        UninstallMsg = "$([char]0x00AB){0}$([char]0x00BB) verrà completamente rimosso dal computer."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Disinstalla selezionati"
+        UninstallSelectedMsg = "Disinstallare {0} app? Questa azione non può essere annullata."
+        UninstallResultTitle = "Esito disinstallazione"
+        UninstallResultMsg = "Disinstallazione completata."
+        UninstallSuccess = "Riuscito: {0}"
+        UninstallFailed = "Non riuscito: {0}"
+        InstallResultTitle = "Esito installazione"
+        InstallResultSuccess = "{0} pacchetto/i installato/i correttamente."
+        InstallResultIssues = "Installazione completata con problemi."
+        InstallResultDetails = "Riusciti: {0}`nNon riusciti: {1}`n`nControlla l$([char]0x2019)elenco per i dettagli."
+        MissingDepsTitle = "Dipendenze mancanti"
+        MissingDepsMsg = "Il pacchetto $([char]0x00AB){0}$([char]0x00BB) richiede dipendenze mancanti. Installare comunque?"
+        NoPackagesTitle = "Nessun pacchetto"
+        NoPackagesMsg = "Nessun pacchetto installabile trovato."
+        NoPackagesDetails = "Ricerca di .appx / .msix / .appxbundle / .msixbundle / .exe / .msi in:`n{0}"
+        FileInfoTitle = "Informazioni file"
+        FileInfoMsg = "Dettagli pacchetto:"
+        SelectVerMsg = "Scegli un$([char]0x2019)altra versione di questo pacchetto dai risultati recuperati."
+        DlFolderNotFound = "Cartella download non trovata: {0}"
+        BtnRetryFailed = "Riprova non riusciti"
+        RetryAttempt = "Nuovo tentativo {0}/{1}"
+        RetryWait = "Attesa di {0} s..."
+        TipFetch = "Recupera l$([char]0x2019)elenco dei pacchetti dal Microsoft Store (Invio)"
+        TipSelectAll = "Seleziona tutti i pacchetti nell$([char]0x2019)elenco"
+        TipDeselectAll = "Deseleziona tutti i pacchetti"
+        TipDownloadAll = "Seleziona tutto e avvia il download"
+        TipBrowse = "Sfoglia file di pacchetto .appx/.msix locali"
+        TipReset = "Cancella tutti i risultati e annulla le operazioni in corso"
+        TipDownload = "Scarica i pacchetti selezionati nella cartella download"
+        TipInstall = "Installa i pacchetti scaricati su questo PC"
+        TipOpenFolder = "Apri la cartella download in Esplora file"
+        TipCancel = "Annulla l$([char]0x2019)operazione in corso di recupero, download o installazione"
+        TipRescan = "Rianalizza le app installate e aggiorna le versioni Store"
+        TipUpdateSelected = "Aggiorna le app selezionate con una versione Store più recente"
+        TipUninstallSelected = "Disinstalla da questo PC le app selezionate"
+        TipViewGrid = "Passa alla vista griglia (schede)"
+        TipViewList = "Passa alla vista elenco"
+        TipExportList = "Esporta l$([char]0x2019)elenco delle app installate in CSV o JSON"
+        TipSelectAllInst = "Seleziona o deseleziona tutte le app installate"
+        TipShowSystem = "Includi i componenti di sistema di Windows nell$([char]0x2019)elenco"
+        TipTheme = "Passa al tema successivo"
+        TipThemeNext = "Passa al tema {0}"
+        TipMinimize = "Riduci a icona"
+        TipMaximize = "Ingrandisci"
+        TipRestore = "Ripristina"
+        TipClose = "Chiudi"
+        TipRetryFailed = "Riprova il download dei pacchetti non riusciti"
+        TipLang = "Cambia lingua (clicca per scorrere)"
+        TipCmbPackage = "Digita o scegli un PackageFamilyName, ID prodotto o URL Store"
+        TipCmbArch = "Seleziona l$([char]0x2019)architettura del processore del pacchetto da recuperare"
+        TipCmbRing = "Seleziona il canale di rilascio dello Store (Retail = stabile)"
+        TipTxtUrl = "Incolla qui un URL di Microsoft Store o un ID prodotto"
+        TipInstalledSearch = "Digita per filtrare l$([char]0x2019)elenco delle app installate per nome"
+        WingetSearchPh = "Cerca pacchetti installati..."
+        WingetRefresh = "⟳ Aggiorna"
+        WingetShowUpdates = "Mostra solo aggiornamenti"
+        WingetAllUsers = "Ambito tutti gli utenti"
+        WingetSelectAll = "Seleziona tutto"
+        WingetDeselectAll = "Deseleziona tutto"
+        WingetUpdateSel = "⬆ Aggiorna selezionati"
+        WingetUpgradeAll = "Aggiorna tutto"
+        WingetChecking = "Controllo di winget..."
+        WingetReady = "Pronto — fai clic su Aggiorna per caricare i pacchetti"
+        WingetNotFound = "winget non trovato. Installa App Installer dallo Store."
+        WingetNotAvail = "winget non disponibile."
+        WingetRunning = "Esecuzione di winget list..."
+        WingetLoadingSub = "Analisi dei pacchetti installati — potrebbe richiedere alcuni secondi"
+        WingetError = "Errore: impossibile ottenere l$([char]0x2019)output di winget."
+        WingetLoaded = "{0} pacchetti caricati"
+        WingetLoadedUpd = "{0} pacchetti caricati — {1} aggiornamento/i disponibile/i"
+        WingetNoPackages = "Nessun pacchetto caricato — fai prima clic su Aggiorna"
+        WingetUpdating = "[{0}/{1}] Aggiornamento..."
+        WingetInstalling = "Installazione..."
+        WingetDownloading = "Download..."
+        WingetVerifying = "Verifica..."
+        WingetDone = "Completato: {0} riusciti"
+        WingetDoneFail = "Completato: {0} riusciti, {1} non riusciti"
+        WingetCount = "{0} / {1} pacchetti ({2} selezionati)"
+        WingetCountUpd = "{0} / {1} pacchetti ({2} selezionati) — {3} aggiornamento/i"
+        WingetTipRefresh = "Ricarica i pacchetti installati da winget"
+        WingetTipShowUpd = "Mostra solo i pacchetti con aggiornamenti disponibili"
+        WingetTipAllUsers = "Applica le operazioni a tutti gli utenti (richiede admin)"
+        WingetTipSelectAll = "Seleziona tutti i pacchetti visibili"
+        WingetTipDeselectAll = "Deseleziona tutti i pacchetti"
+        WingetTipUpdateSel = "Aggiorna i pacchetti selezionati"
+        WingetTipUpgradeAll = "Aggiorna tutti i pacchetti con aggiornamenti disponibili"
+        PageWingetSub = "Gestisci pacchetti Winget installati e aggiornamenti"
+        WingetBadgeUpdate = "↑ Aggiornamento disponibile"
+        WingetBadgeDone = "Aggiornato ✓"
+        WingetBadgeUpToDate = "✓ Aggiornato"
+        WingetHideUpdate = "Nascondi aggiornamento"
+        WingetShowUpdate = "Mostra di nuovo aggiornamento"
+        WingetBadgeHidden = "— Nascosto"
+        InstHideApp = "Nascondi app"
+        BadgeDownloaded = "SCARICATO"
+        BadgeFailed = "NON RIUSCITO"
+        BadgeInstalled = "INSTALLATO"
+        BadgeMainApp = "APP PRINCIPALE"
+        BadgeDependency = "DIPENDENZA"
+        BadgeUninstalled = "DISINSTALLATO"
+        PhFetchFilter = "Filtra i risultati..."
+        ChkHideOlder = "Nascondi precedenti"
+        FetchEmpty = "Nessun pacchetto caricato. Seleziona un$([char]0x2019)app o incolla un URL di Microsoft Store qui sopra, poi fai clic su Recupera."
+        TipFetchFilter = "Filtra i pacchetti recuperati per nome, versione o stato"
+        TipHideOlder = "Nascondi dall$([char]0x2019)elenco le versioni precedenti/obsolete"
+        ChkUpdatesOnly = "Solo aggiornamenti"
+        TipUpdatesOnly = "Mostra solo le app con un aggiornamento Store disponibile"
+        TipClearSearch = "Cancella ricerca"
+        TipInstMore = "Altre azioni"
+        TipInstCancel = "Annulla l$([char]0x2019)operazione attiva di analisi, aggiornamento o disinstallazione"
+        TipInstRing = "Seleziona il canale di rilascio per le ricerche di aggiornamenti"
+        InstalledEmpty = "Nessuna app installata corrisponde al filtro corrente."
+        CtxInstUpdateOne = "Aggiorna questa app"
+        CtxInstCopyStoreVer = "Copia versione Store"
+        CtxInstToggleCheck = "Seleziona / deseleziona"
+        CtxInstExportList = "Esporta elenco..."
+        CtxInstSelectUpdatable = "Seleziona solo aggiornabili"
+        CtxInstRestoreHidden = "Ripristina app nascoste"
+        CtxInstCopyPfns = "Copia PFN selezionati"
+        WingetAllSources = "Tutte"
+        WingetEmpty = "Nessun pacchetto Winget corrisponde al filtro corrente."
+        WingetMissingAction = "Vai a Impostazioni → Aggiorna Winget"
+        WingetUacPrompt = "Per concedere la licenza a winget è necessaria l$([char]0x2019)approvazione dell$([char]0x2019)amministratore (UAC).`n`nApprova la richiesta di sicurezza di Windows che apparirà."
+        TipWingetSource = "Filtra i pacchetti per origine (Tutte / winget / msstore)"
+        TipWingetMore = "Altre azioni Winget"
+        TipWingetCancel = "Annulla l$([char]0x2019)operazione Winget attiva"
+        CtxWingetUpgradeOne = "Aggiorna pacchetto"
+        CtxWingetUninstall = "Disinstalla..."
+        CtxWingetInfo = "Informazioni pacchetto..."
+        CtxWingetCopyId = "Copia ID"
+        CtxWingetCopyName = "Copia nome"
+        CtxWingetCopyVer = "Copia versione"
+        CtxWingetCopyCmd = "Copia comando di aggiornamento"
+        CtxWingetSelectUpdatable = "Seleziona solo aggiornabili"
+        CtxWingetExport = "Esporta elenco..."
+        CtxWingetRestoreHidden = "Ripristina aggiornamenti nascosti"
+        BtnDlRefresh = "Aggiorna"
+        BtnDlOpenFolder = "Apri cartella"
+        BtnDlCleanPart = "Pulisci file .part"
+        BtnDlClear = "Svuota"
+        BtnLogCopy = "Copia log"
+        BtnLogClear = "Cancella log"
+        BtnCardInstall = "Installa"
+        BtnCardOpen = "Cartella"
+        BtnCardDelete = "Elimina"
+        DlFilesHdr = "FILE"
+        DlTotalSizeHdr = "DIMENSIONE TOTALE"
+        DlFolderHdr = "SCARICATI"
+        TipDlRefresh = "Aggiorna l$([char]0x2019)elenco dei file scaricati"
+        TipDlOpenFolder = "Apri la cartella download in Esplora file"
+        TipDlCleanPart = "Elimina i download .part incompleti"
+        TipLogCopy = "Copia il log del programma di installazione negli appunti"
+        TipLogClear = "Cancella l$([char]0x2019)output del log del programma di installazione"
+        PhHistorySearch = "Cerca nella cronologia..."
+        HistFilterAll = "Tutto"
+        HistFilterDownloaded = "Scaricato"
+        HistFilterInstalled = "Installato"
+        HistFilterFailed = "Non riuscito"
+        HistFilterUninstalled = "Disinstallato"
+        BtnHistoryExport = "Esporta"
+        BtnHistoryClear = "Svuota"
+        TipHistorySearch = "Filtra le voci della cronologia per nome pacchetto o esito"
+        TipHistoryFilter = "Filtra la cronologia per esito dell$([char]0x2019)azione"
+        TipHistoryExport = "Esporta la cronologia in CSV o JSON"
+        TipHistoryClear = "Elimina tutte le voci della cronologia"
+        CtxHistCopyName = "Copia nome pacchetto"
+        CtxHistCopyDetails = "Copia dettagli"
+        CtxHistFetchAgain = "Recupera di nuovo"
+        CtxHistRemove = "Rimuovi voce"
+        SetWingetHdr = "STRUMENTI WINGET"
+        SetWingetUpdate = "Aggiorna Winget"
+        SetWingetUpdateSub = "Aggiorna Winget (App Installer) all$([char]0x2019)ultima versione per evitare errori di hash"
+        SetWingetUpdateBtn = "⬆ Aggiorna"
+        SetWingetVersion = "Versione installata"
+        SetWingetCheckBtn = "↻ Controlla"
+        SetWingetChecking = "⟳ Controllo..."
+        SetWingetNotFound = "Non trovato"
+        SetWingetError = "Errore"
+        SetWingetUpdating = "Aggiornamento..."
+        SetWingetStep1Start = "⟳ Passaggio 1/4 — avvio..."
+        SetWingetStep1 = "⟳ Passaggio 1/4 — tentativo di aggiornamento dalla sorgente winget..."
+        SetWingetStep2 = "⟳ Passaggio 2/4 — tentativo tramite la sorgente msstore..."
+        SetWingetStep3 = "⟳ Passaggio 3/4 — tentativo tramite ID prodotto Store..."
+        SetWingetStep4 = "⟳ Passaggio 4/4 — download dell$([char]0x2019)ultima versione da GitHub..."
+        SetWingetStep1Of1 = "⟳ Passaggio 1/1 — download dell$([char]0x2019)ultima versione da GitHub..."
+        SetWingetNotInstalledGh = "⟳ Winget non è installato — installazione da GitHub..."
+        SetWingetSuccess = "✔ Winget aggiornato correttamente! Riavvia l$([char]0x2019)app."
+        SetWingetSuccessStore = "✔ Winget (msstore) aggiornato! Riavvia l$([char]0x2019)app."
+        SetWingetSuccessGh = "✔ Winget {0} installato/aggiornato da GitHub! Riavvia l$([char]0x2019)app."
+        SetWingetFailBundle = "✘ Nessun .msixbundle trovato nell$([char]0x2019)ultima release GitHub."
+        SetWingetFailGh = "✘ Installazione da GitHub non riuscita: {0}"
+        SetWingetFailManual = "✘ Installa/aggiorna App Installer manualmente dal Microsoft Store."
+        SetWingetInstalling = "⟳ Download completato, installazione del pacchetto..."
+        SetWingetDownloading = "Download"
+        SetWingetRepair = "Ripara Winget"
+        SetWingetRepairSub = "Registra di nuovo App Installer e correggi il PATH utente affinché winget funzioni in CMD e PowerShell"
+        SetWingetRepairBtn = "⚙ Ripara"
+        SetWingetRepairing = "⟳ Riparazione di winget..."
+        SetWingetRepairDone = "✔ Riparazione di Winget completata — {0}"
+        SetWingetRepairFail = "✘ Riparazione di Winget non riuscita: {0}"
+        SetWingetRepairStep1 = "⟳ Passaggio 1/3 — nuova registrazione di App Installer..."
+        SetWingetRepairStep2 = "⟳ Passaggio 2/3 — correzione del PATH utente..."
+        SetWingetRepairStep3 = "⟳ Passaggio 3/3 — verifica di winget..."
+        SetWingetAutoRepair = "Riparazione automatica di Winget"
+        SetWingetAutoRepairSub = "Registra di nuovo App Installer e correggi il PATH automaticamente quando winget è danneggiato o assente"
+        TipAutoRepairWinget = "Esegui automaticamente la riparazione di winget all$([char]0x2019)avvio se winget non viene trovato o non funziona"
+        BtnOpenDlFolderShort = "Apri"
+        BtnOpenSettingsFolder = "Cartella impostazioni"
+        BtnResetSettings = "Ripristina valori predefiniti"
+        BtnRestoreHidden = "Ripristina nascosti"
+        BtnRestoreHiddenCount = "Ripristina nascosti ({0})"
+        SettingsSavedMsg = "✓ Impostazioni salvate"
+        ResetSettingsTitle = "Reimposta impostazioni"
+        ResetSettingsMsg = "Reimpostare tutte le impostazioni dell$([char]0x2019)app ai valori predefiniti?"
+        RestoreHiddenDone = "{0} elemento/i nascosto/i ripristinato/i."
+        RestoreHiddenNone = "Nessuna app o aggiornamento nascosto da ripristinare."
+        TipSetLang = "Cambia la lingua dell$([char]0x2019)interfaccia"
+        TipSetTheme = "Scegli il tema colori dell$([char]0x2019)app"
+        TipSetOverlay = "Scegli una sovrapposizione di motivo di sfondo discreta"
+        TipSetDlFolder = "Scegli la cartella predefinita per i pacchetti scaricati"
+        TipSetOpenDlFolder = "Apri la cartella download corrente in Esplora file"
+        TipSetArch = "Architettura CPU di destinazione predefinita per le richieste Store"
+        TipSetRing = "Canale di rilascio Microsoft Store predefinito"
+        TipSetForceReinstall = "Disinstalla l$([char]0x2019)app esistente prima di reinstallare"
+        TipSetDeleteAfterInstall = "Elimina i file di pacchetto dopo un$([char]0x2019)installazione riuscita"
+        TipOpenSettingsFolder = "Apri la cartella che contiene settings.json"
+        TipResetSettings = "Ripristina tutte le preferenze ai valori di fabbrica"
+        TipRestoreHidden = "Mostra di nuovo tutte le app e gli aggiornamenti Winget nascosti"
+        TipUpdateWinget = "Aggiorna o installa Winget (App Installer)"
+        TipCheckWinget = "Controlla la versione di Winget attualmente installata"
+        TipRepairWinget = "Registra di nuovo App Installer, correggi il PATH utente e verifica che winget funzioni in ogni terminale"
+        TipNavFetch = "Recupera e scarica pacchetti Microsoft Store (Ctrl+1)"
+        TipNavInstalled = "Gestisci app e aggiornamenti Store installati (Ctrl+2)"
+        TipNavWinget = "Gestisci pacchetti e aggiornamenti Winget (Ctrl+3)"
+        TipNavDownloads = "Visualizza file di pacchetto scaricati e log di installazione (Ctrl+4)"
+        TipNavHistory = "Visualizza la cronologia recente di download e installazioni (Ctrl+5)"
+        TipNavSettings = "Configura aspetto, cartelle e strumenti (Ctrl+6)"
+        SelectVerTitle = "Seleziona versione"
+        SelectVerSub = "Scegli una versione del pacchetto per {0}:"
+        SelectVerColType = "Tipo"
+        SelectVerColArch = "Arch."
+        SelectVerApply = "Seleziona"
+        SelectVerNoAlt = "Nessun$([char]0x2019)altra versione trovata per questo pacchetto nei risultati attuali."
+        CopiedToClipboard = "Copiato: {0}"
+        CopyFailed = "Copia negli appunti non riuscita: {0}"
+        DownloadAllConfirmTitle = "Scarica tutti i pacchetti"
+        DownloadAllConfirmMsg = "Questo elenco contiene {0} versione/i precedente/i. Fai clic su Sì per scaricare Più recente + dipendenze ({1} elementi), oppure su No per scaricare TUTTI i {2} elementi."
+        DlCleanPartDone = "{0} file .part incompleto/i eliminato/i."
+        DlCleanPartNone = "Nessun file .part incompleto trovato."
+        DlCardDeleteTitle = "Elimina file scaricato"
+        DlCardDeleteMsg = "Eliminare definitivamente $([char]0x00AB){0}$([char]0x00BB)?"
+        DlCardDeleted = "Eliminato: {0}"
+        TipDlClear = "Elimina tutti i file dalle cartelle download e svuota l$([char]0x2019)elenco"
+        DlClearTitle = "Svuota download"
+        DlClearMsg = "Eliminare definitivamente i {0} file dalle cartelle download? Azione irreversibile."
+        DlCleared = "{0} file eliminati dalle cartelle download."
+        DlClearEmpty = "Nessun file trovato nelle cartelle download."
+        DlClearBusy = "È in corso un download. Attendi."
+        HistoryClearTitle = "Svuota cronologia"
+        HistoryClearMsg = "Eliminare tutte le voci della cronologia? Azione irreversibile."
+        HistoryCleared = "Cronologia svuotata."
+        HistoryExportTitle = "Esporta cronologia"
+        HistoryNoData = "Nessuna voce di cronologia da esportare."
+        WingetUpgradeAllTitle = "Aggiorna tutti i pacchetti"
+        WingetUpgradeAllMsg = "Aggiornare i {0} pacchetti con aggiornamenti disponibili?"
+        WingetUninstallTitle = "Disinstalla pacchetto Winget"
+        WingetUninstallMsg = "Disinstallare $([char]0x00AB){0}$([char]0x00BB) ({1})?"
+        WingetUninstalling = "Disinstallazione di {0}..."
+        WingetUninstallOk = "Disinstallato: {0}"
+        WingetUninstallFail = "Disinstallazione di {0} non riuscita: {1}"
+        WingetInfoTitle = "Informazioni pacchetto"
+        WingetInfoLoading = "Caricamento informazioni di {0}..."
+        WingetExportTitle = "Esporta pacchetti Winget"
+        WingetExportNoData = "Nessun pacchetto Winget da esportare."
+        WingetHideDone = "Aggiornamento nascosto per $([char]0x00AB){0}$([char]0x00BB)."
+        WingetUnhideDone = "Visibilità dell$([char]0x2019)aggiornamento ripristinata per $([char]0x00AB){0}$([char]0x00BB)."
+        WingetHashFailHint = "Hash non corretto: il nuovo tentativo senza admin non è riuscito. Aggiorna Winget da Impostazioni → Aggiorna Winget."
+        StoreOpenFailed = "Impossibile aprire il Microsoft Store: {0}"
+        BrowseAddedMsg = "{0} file aggiunti: {1} app, {2} dipendenze"
+        FetchFoundMsg = "{0} pacchetti trovati [arch={1}, canale={2}]"
+        FetchNoArchMsg = "Nessun pacchetto trovato per l$([char]0x2019)architettura $([char]0x00AB){0}$([char]0x00BB). Prova x64, ARM64 o un$([char]0x2019)altra architettura."
+        EasterEggTitle = "Sorpresa! Hai trovato l$([char]0x2019)uovo di Pasqua."
+        EasterEggSub = "Fai clic in un punto qualsiasi per chiudere"
+        DlReadyMsg = "{0}/{1} file pronti -> {2}"
+        DlDoneMsg = "{0}/{1} scaricati -> {2}"
+        DlDoneFailMsg = "{0}/{1} scaricati, {2} non riusciti -> {3}"
+        DlCancelledMsg = "Download annullato ({0}/{1} completati)."
+        OpCancelledMsg = "Operazione annullata."
+        ScanCancelledMsg = "Analisi annullata."
+        UninstallCancelledMsg = "Disinstallazione annullata ({0} rimossi)."
+        RingChangedHint = "Canale impostato su {0} — fai clic su Ripeti analisi per aggiornare le versioni Store."
+        InstNoUpdatable = "Nessuna app aggiornabile nell$([char]0x2019)elenco attuale."
+        InstSelectedUpdatable = "{0} app aggiornabili selezionate."
+        InstNoSelectedPfns = "Nessuna app selezionata per copiare i PFN."
+        InstCopiedPfns = "{0} PFN copiati negli appunti."
+        WgSelectedUpdatable = "{0} pacchetti aggiornabili selezionati."
+        WgNoUpdatable = "Nessun pacchetto aggiornabile nell$([char]0x2019)elenco attuale."
+        NoDownloadableSel = "Nessun pacchetto web scaricabile selezionato."
+        BtnOpenInstalledApp = "Apri app"
+        TipOpenInstalledApp = "Avvia l$([char]0x2019)app installata"
+        CtxLaunchApp = "Apri app installata"
+        LaunchAppFailed = "Impossibile avviare {0}: {1}"
+        DlCompleteTitle = "Download completato"
+        DlCompleteDlgMsg = "{0}/{1} pacchetti scaricati correttamente."
+        DlReadyDlgMsg = "Tutti i {0}/{1} pacchetti sono già scaricati e pronti."
+        DlCompleteFailTitle = "Download completato con problemi"
+        DlCompleteFailDlgMsg = "{0}/{1} pacchetti scaricati, {2} non riusciti."
+        DlCompleteFolderInfo = "Cartella: {0}"
+        BtnInstallNow = "Installa ora"
+        PkgTitleLatest = "Applicazione"
+        PkgTitleDep = "Dipendenze"
+        PkgTitleOld = "Versioni precedenti"
+        SettingsApplied = "Impostazioni applicate."
+        RgEmptyResponse = "rg-adguard ha restituito una risposta vuota. Controlla URL/rete."
+        RgNoPackages = "rg-adguard non ha trovato pacchetti per questo URL/canale. Prova un altro canale o verifica l$([char]0x2019)URL."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "min"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "MB/s"
+        NoFailedRetry = "Nessun elemento non riuscito da riprovare."
+        InstallingProgressFmt = "Installazione ({0}/{1}): {2} · {3} %"
+        InstallerErrorPrefix = "Errore del programma di installazione"
+        InstallFailedPrefix = "Installazione non riuscita"
+        RemovingLegacyFmt = "Rimozione versione precedente: {0}"
+        StoreServicesStoppedMsg = "Alcuni servizi richiesti dal Microsoft Store non sono in esecuzione:`n`n{0}`n`nAvviarli automaticamente prima di continuare?"
+        RequiresBuildFmt = "Richiesto build {0} (attuale: {1})"
+        UnknownErrorHex = "Errore sconosciuto ({0})"
+        WingetBatchCancelledSome = "Annullato. {0} pacchetti aggiornati."
+        WingetBatchCancelled = "Aggiornamento annullato."
+    }
+    NL = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Pakketten ophalen"
+        NavInstalled = "Geïnstalleerd"
+        NavDownloads = "Downloads"
+        NavSettings = "Instellingen"
+        NavHistory = "Geschiedenis"
+        NavWinget = "Winget"
+        PageFetch = "Store-pakketten opvragen"
+        PageFetchSub = "Plak een Microsoft Store-URL, product-id of pakketfamilienaam"
+        PageInstalled = "Geïnstalleerde apps"
+        PageInstSub = "Lokaal geïnstalleerde MSIX / APPX-pakketten"
+        PageDownloads = "Downloads"
+        PageDlSub = "Eerder gedownloade pakketbestanden"
+        PageSettings = "Instellingen"
+        PageSetSub = "Voorkeuren en standaardwaarden van de app"
+        PageHistory = "Geschiedenis"
+        PageHistSub = "Recente geschiedenis van ophalen en installeren"
+        LblUrl = "Microsoft Store-URL of product-id (optioneel)"
+        LblFieldPackage = "Pakketnaam / product-id"
+        LblFieldArch = "Architectuur"
+        LblFieldRing = "Release-ring"
+        BtnFetch = "Ophalen"
+        BtnSelectAll = "Alles selecteren"
+        BtnDeselectAll = "Alles deselecteren"
+        BtnDownloadAll = "Alles downloaden"
+        BtnBrowse = "Lokaal bestand toevoegen"
+        BtnReset = "Resetten"
+        BtnDownload = "Downloaden"
+        BtnInstall = "Installeren"
+        BtnOpenFolder = "Downloadmap openen"
+        StatusReady = "Gereed"
+        StatusFetch = "Pakketinformatie ophalen..."
+        StatusNoUrl = "Voer een URL of product-id in."
+        BtnLang = "NL"
+        FetchHint = "Plak een appnaam, product-id (9N…), PackageFamilyName of een apps.microsoft.com-link"
+        PhSearchCapsule = "Pakketnaam, product-id of Store-link..."
+        LblDepsHdr = "Afhankelijkheden"
+        PaidWarnTitle = "Betaald Microsoft Store-pakket ({0})"
+        PaidWarnTitleNoPrice = "Betaald Microsoft Store-pakket"
+        PaidWarnBody = "Deze app staat in de Microsoft Store als betaald vermeld. Zonder licentie die op je Microsoft-account is gekocht, mislukt het starten na installatie met fout 0x803F8001. Als er een gratis desktopversie bestaat, installeer die dan via het tabblad Winget of de website van de ontwikkelaar."
+        PaidWarnTrialNote = " (Een gratis proefversie op de pagina geeft geen licentie voor het volledige pakket.)"
+        BtnOpenStoreShort = "Store openen"
+        PaidDlgTitle = "Betaalde Microsoft Store-app"
+        PaidDlgMsgDownload = "$([char]0x2018){0}$([char]0x2019) lijkt een betaalde Microsoft Store-app te zijn{1}. Toch downloaden?"
+        PaidDlgMsgInstall = "$([char]0x2018){0}$([char]0x2019) lijkt een betaalde Microsoft Store-app te zijn{1}. Toch installeren?"
+        PaidDlgDetails = "Lokaal installeren (sideloading) van een betaald MSIX/APPX-pakket omzeilt de Microsoft Store-licentie niet. Als je account deze app niet bezit, blokkeert Windows het starten met fout 0x803F8001. Kijk op het tabblad Winget of de officiële website als er een gratis desktopinstallatie beschikbaar is."
+        StatusCheckingPaid = "Microsoft Store-prijs/licentie controleren..."
+        StatusPaidCancelled = "Download geannuleerd (betaalde Microsoft Store-app)."
+        LblDepsSummary = "{0} pakketten · {1}"
+        LblDepsSummary1 = "{0} pakket · {1}"
+        BtnDepsRemoveAll = "Alles deselecteren"
+        BtnDepsSelectAll = "Alles selecteren"
+        LblOlderSummary = "Oudere versies ({0}) · {1}"
+        BtnOlderShow = "Tonen"
+        BtnOlderHide = "Verbergen"
+        LblSelectedFmt = "{0} geselecteerd"
+        LblConn = "Verbonden"
+        BtnUninstallSelected = "Selectie verwijderen"
+        BtnUpdateSelected = "Selectie bijwerken"
+        BtnRescan = "Opnieuw scannen"
+        BtnExportList = "Lijst exporteren"
+        ExportDialogTitle = "Lijst met geïnstalleerde apps exporteren"
+        ExportFilterCsv = "CSV-bestanden (*.csv)|*.csv"
+        ExportFilterJson = "JSON-bestanden (*.json)|*.json"
+        ExportSuccess = "{0} apps geëxporteerd naar: {1}"
+        ExportError = "Exporteren mislukt: {0}"
+        ExportNoData = "Geen app-gegevens om te exporteren. Start eerst een scan."
+        ChkSelectAllInst = "Alles selecteren"
+        ChkShowSystemApps = "Systeemapps tonen"
+        LblRing = "Ring:"
+        LblInstall = "Installatie:"
+        RadAllUsers = "Alle gebruikers"
+        RadCurrentUser = "Huidige gebruiker"
+        ColApplication = "Toepassing"
+        ColInstalled = "Geïnstalleerde versie"
+        ColStore = "Store-versie"
+        ColAvailable = "Beschikbaar"
+        ColSource = "Bron"
+        ColStatus = "Status"
+        ColVersion = "Versie"
+        ColSize = "Grootte"
+        ColPackage = "Pakket"
+        CtxCopyName = "Bestandsnaam kopiëren"
+        CtxCopyVersion = "Versie kopiëren"
+        CtxCopyUrl = "Download-URL kopiëren"
+        CtxCopyStoreId = "Store-id kopiëren"
+        CtxSelectVer = "Versie selecteren..."
+        CtxFileInfo = "Bestandsinfo..."
+        CtxOpenUrl = "URL in browser openen"
+        CtxOpenStore = "Openen in Microsoft Store"
+        CtxOpenFolder = "Downloadmap openen"
+        CtxRetryDl = "Download opnieuw proberen"
+        CtxToggle = "Selecteren / deselecteren"
+        CtxInstUninstall = "App verwijderen"
+        CtxInstCopyPfn = "PackageFamilyName kopiëren"
+        CtxInstCopyName = "Naam kopiëren"
+        CtxInstCopyVer = "Geïnstalleerde versie kopiëren"
+        CtxInstOpenStore = "Openen in Microsoft Store"
+        CtxInstOpenFolder = "Installatiemap openen"
+        BadgeLatest = "NIEUWSTE"
+        BadgeDep = "DEP"
+        BadgeOlder = "VEROUDERD"
+        BadgeUpToDate = "BIJGEWERKT"
+        BadgeUpdateAvailable = "UPDATE BESCHIKBAAR"
+        BadgeAhead = "NIEUWER"
+        BadgeChecking = "CONTROLEREN"
+        BadgeSystem = "SYSTEEM"
+        BadgeNA = "N/B"
+        BadgeUnknown = "ONBEKEND"
+        BadgeReady = "GEREED"
+        BadgeQueued = "IN WACHTRIJ"
+        BadgeExists = "BESTAAT"
+        BadgeComplete = "VOLTOOID"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "{0} apps gevonden"
+        StatusUpdatesAvail = "{0} update(s) beschikbaar"
+        StatusFetching = "[{0}/{1}] Store-versies ophalen..."
+        StatusDoneSummary = "Voltooid ({0} bijgewerkt, {1} updates, {2} n/b)"
+        StatusCheckComplete = "Store-versiecontrole voltooid. {0} update(s) beschikbaar."
+        StatusInstFound = "{0} geïnstalleerde apps gevonden - Store-versies ophalen..."
+        StatusScanning = "Scannen..."
+        SetGeneral = "ALGEMEEN"
+        SetDownloads = "DOWNLOADS"
+        SetInstall = "INSTALLATIE"
+        SetAbout = "OVER"
+        SetUpdateLabel = "UPDATE"
+        SetUpdateCheckBtn = "Controleren"
+        SetUpdateNowBtn = "Bijwerken"
+        TipCheckAppUpdate = "Op GitHub zoeken naar een nieuwere versie"
+        TipUpdateNow = "De nieuwste versie downloaden en installeren"
+        UpdateStatusIdle = "Huidige versie: v{0}"
+        UpdateStatusChecking = "Zoeken naar updates..."
+        UpdateStatusLatest = "Bijgewerkt — v{0} is de nieuwste versie."
+        UpdateStatusNew = "Nieuwe versie beschikbaar: v{0}"
+        UpdateStatusFailed = "Updatecontrole mislukt: {0}"
+        UpdateStatusNoRelease = "Nog geen release gepubliceerd op GitHub."
+        UpdateDownloading = "v{0} downloaden..."
+        UpdateStatusReady = "v{0} gedownload — herstart de app om toe te passen."
+        UpdateReadyTitle = "Update gereed"
+        UpdateReadyMsg = "Versie {0} is gedownload. De app nu herstarten om toe te passen?"
+        UpdateAutoPromptMsg = "Versie {0} is beschikbaar. Nu downloaden en installeren?"
+        UpdateStatusDisabled = "Updatecontrole is uitgeschakeld in de instellingen."
+        SetUpdateChecksLabel = "Updatecontrole"
+        SetUpdateChecksSub = "Bij het starten op GitHub naar een nieuwe versie zoeken en voor het downloaden vragen"
+        SetLangLabel = "Taal"
+        SetLangSub = "Weergavetaal van de interface"
+        SetThemeLabel = "Thema"
+        SetThemeSub = "Kies uit 15 verschillende thema$([char]0x2019)s"
+        SetFontLabel = "Lettertypefamilie"
+        SetFontSub = "Kies het lettertype van de interface"
+        SetFontSizeLabel = "Lettergrootte"
+        SetFontSizeSub = "De algehele tekstschaal aanpassen"
+        SetTextToneLabel = "Teksttoon"
+        SetTextToneSub = "Contrast en warmte van de tekst fijn afstellen"
+        FontSizeSmall = "Klein"
+        FontSizeNormal = "Normaal"
+        FontSizeLarge = "Groot"
+        FontSizeXLarge = "Extra groot"
+        TextToneDefault = "Themastandaard"
+        TextToneHighContrast = "Hoog contrast"
+        TextToneSoftWarm = "Zacht / Warm"
+        TextToneCoolCrisp = "Koel / Scherp"
+        TextToneAccent = "Accentgetint"
+        SetWaveLabel = "Achtergrondoverlay"
+        SetWaveSub = "Kies een subtiel visueel achtergrondeffect"
+        SetAnimLabel = "Laadanimatie"
+        SetAnimSub = "Indicatorstijl tijdens scannen van Geïnstalleerd / Winget"
+        AnimSpinner = "Spinner (draaiend)"
+        AnimDots = "Stippen (stuiterend)"
+        AnimProgress = "Voortgangsbalk"
+        AnimNone = "Geen (alleen tekst)"
+        SetViewLabel = "Standaard app-weergave"
+        SetViewSub = "Lijst- of rasterindeling (kaarten) voor de tabbladen Geïnstalleerd en Winget"
+        ViewList = "Lijst"
+        ViewGrid = "Raster (kaarten)"
+        OverlayNone = "Geen"
+        OverlayWave = "Golf"
+        OverlayGrid = "Raster"
+        SetDlFolderLabel = "Standaard downloadmap"
+        SetArchLabel = "Architectuur"
+        SetArchSub = "Standaard pakketarchitectuur"
+        SetRingLabel = "Standaard ring"
+        SetRingSub = "Store-release-ring"
+        SetForceReinstallLabel = "Herinstallatie forceren"
+        SetForceReinstallSub = "Bestaande versie vóór installatie verwijderen (altijd opnieuw installeren)"
+        SetDeleteAfterInstallLabel = "Na installatie verwijderen"
+        SetDeleteAfterInstallSub = "Het gedownloade pakketbestand na een geslaagde installatie verwijderen"
+        SetAutoInstallLabel = "Automatisch installeren na download"
+        SetAutoInstallSub = "Na voltooiing van de download automatisch met installeren beginnen"
+        SetShowInstallPopupLabel = "Installatieresultaat tonen"
+        SetShowInstallPopupSub = "Na installatie het venster OK / App openen tonen"
+        SetApplyBtn = "Instellingen toepassen"
+        SetRuntimeLabel = "OMGEVING"
+        SetTargetOSLabel = "DOELSYSTEEM"
+        DlgOK = "OK"
+        DlgCancel = "Annuleren"
+        DlgYes = "Ja"
+        DlgNo = "Nee"
+        BtnChangeDlFolder = "Wijzigen"
+        DlOverallProgress = "TOTALE VOORTGANG"
+        DlSpeed = "SNELHEID"
+        DlETA = "RESTERENDE TIJD"
+        DlQueued = "IN WACHTRIJ"
+        DlInstallerLog = "INSTALLATIELOG"
+        DlNoActivity = "Nog geen activiteit."
+        ColTime = "Tijd"
+        ColResult = "Resultaat"
+        BtnCancel = "✕ Annuleren"
+        BtnCancelDownload = "Download annuleren"
+        BtnCancelling = "Annuleren..."
+        PhUrl = "Plak een Store-URL, product-id of PackageFamilyName"
+        PhInstSearch = "Geïnstalleerde apps filteren..."
+        HistoryEmpty = "Nog geen geschiedenis. Geïnstalleerde of gedownloade pakketten verschijnen hier."
+        DlEmpty = "Geen gedownloade pakketten gevonden. Haal pakketten op en download ze via het tabblad Pakketten ophalen."
+        StatusUpdateQueue = "Update {0}/{1}: {2} ophalen..."
+        StatusUpdateQueueDone = "Updatewachtrij voltooid: {0}/{1} updates geslaagd"
+        StatusUpdateQueueFinished = "Updatewachtrij voltooid."
+        StatusUpdateQueueProcessed = "Geslaagde updates: {0} van {1}"
+        UpdateQueueTitle = "Updates voltooid"
+        UpdateQueueConfirmMsg = "{0} app(s) in de wachtrij plaatsen voor update via het tabblad Ophalen?"
+        UpdateQueueConfirmSub = "Elke app wordt achtereenvolgens opgehaald, gedownload en geïnstalleerd."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Selectie bijwerken"
+        NoSelectionTitle = "Geen selectie"
+        NoSelectionMsg = "Geen apps geselecteerd. Vink eerst de vakjes aan naast apps met $([char]0x2018){0}$([char]0x2019)."
+        NoSelectionUninstall = "Geen apps geselecteerd. Vink eerst de vakjes aan naast apps die je wilt verwijderen."
+        AdminTitle = "Beheerdersrechten aanbevolen"
+        AdminMsgUpdate = "Verwijderen voor ALLE gebruikers vereist beheerdersrechten.`n`nZonder beheerdersrechten wordt alleen de installatie van de huidige gebruiker verwijderd."
+        AdminContinue = "Toch doorgaan?"
+        AdminMsgInstall = "Installeren werkt beter als beheerder.`n`nZonder beheerdersrechten werkt alleen installatie voor de $([char]0x2018)huidige gebruiker$([char]0x2019)."
+        UninstallTitle = "App verwijderen"
+        UninstallMsg = "$([char]0x2018){0}$([char]0x2019) wordt volledig van je computer verwijderd."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Selectie verwijderen"
+        UninstallSelectedMsg = "{0} app(s) verwijderen? Dit kan niet ongedaan worden gemaakt."
+        UninstallResultTitle = "Resultaat verwijderen"
+        UninstallResultMsg = "Verwijderen voltooid."
+        UninstallSuccess = "Geslaagd: {0}"
+        UninstallFailed = "Mislukt: {0}"
+        InstallResultTitle = "Installatieresultaat"
+        InstallResultSuccess = "{0} pakket(ten) succesvol geïnstalleerd."
+        InstallResultIssues = "Installatie voltooid met problemen."
+        InstallResultDetails = "Geslaagd: {0}`nMislukt: {1}`n`nZie de lijst voor details."
+        MissingDepsTitle = "Ontbrekende afhankelijkheden"
+        MissingDepsMsg = "Pakket $([char]0x2018){0}$([char]0x2019) vereist ontbrekende afhankelijkheden. Toch installeren?"
+        NoPackagesTitle = "Geen pakketten"
+        NoPackagesMsg = "Geen installeerbare pakketten gevonden."
+        NoPackagesDetails = "Zoeken naar .appx / .msix / .appxbundle / .msixbundle / .exe / .msi in:`n{0}"
+        FileInfoTitle = "Bestandsinfo"
+        FileInfoMsg = "Pakketdetails:"
+        SelectVerMsg = "Kies een andere versie van dit pakket uit de opgehaalde resultaten."
+        DlFolderNotFound = "Downloadmap niet gevonden: {0}"
+        BtnRetryFailed = "Mislukte opnieuw proberen"
+        RetryAttempt = "Nieuwe poging {0}/{1}"
+        RetryWait = "Wachten {0} s..."
+        TipFetch = "Pakketlijst ophalen uit de Microsoft Store (Enter)"
+        TipSelectAll = "Alle pakketten in de lijst aanvinken"
+        TipDeselectAll = "Alle pakketten uitvinken"
+        TipDownloadAll = "Alles selecteren en met downloaden beginnen"
+        TipBrowse = "Lokale .appx/.msix-pakketbestanden kiezen"
+        TipReset = "Alle resultaten wissen en lopende bewerkingen annuleren"
+        TipDownload = "Aangevinkte pakketten naar de downloadmap downloaden"
+        TipInstall = "Gedownloade pakketten op deze pc installeren"
+        TipOpenFolder = "De downloadmap in Verkenner openen"
+        TipCancel = "De lopende bewerking voor ophalen, downloaden of installeren annuleren"
+        TipRescan = "Geïnstalleerde apps opnieuw scannen en Store-versies vernieuwen"
+        TipUpdateSelected = "Aangevinkte apps met een nieuwere Store-versie bijwerken"
+        TipUninstallSelected = "Aangevinkte apps van deze pc verwijderen"
+        TipViewGrid = "Naar rasterweergave (kaarten) schakelen"
+        TipViewList = "Naar lijstweergave schakelen"
+        TipExportList = "De lijst met geïnstalleerde apps als CSV of JSON exporteren"
+        TipSelectAllInst = "Alle geïnstalleerde apps aanvinken of uitvinken"
+        TipShowSystem = "Windows-systeemcomponenten in de lijst opnemen"
+        TipTheme = "Naar het volgende thema schakelen"
+        TipThemeNext = "Naar thema {0} schakelen"
+        TipMinimize = "Minimaliseren"
+        TipMaximize = "Maximaliseren"
+        TipRestore = "Herstellen"
+        TipClose = "Sluiten"
+        TipRetryFailed = "Het downloaden van mislukte pakketten opnieuw proberen"
+        TipLang = "Taal wijzigen (klik om te wisselen)"
+        TipCmbPackage = "Typ of kies een PackageFamilyName, product-id of Store-URL"
+        TipCmbArch = "Selecteer de processorarchitectuur van het op te halen pakket"
+        TipCmbRing = "Selecteer de release-ring van de Store (Retail = stabiel)"
+        TipTxtUrl = "Plak hier een Microsoft Store-URL of product-id"
+        TipInstalledSearch = "Typ om de lijst met geïnstalleerde apps op naam te filteren"
+        WingetSearchPh = "Geïnstalleerde pakketten zoeken..."
+        WingetRefresh = "⟳ Vernieuwen"
+        WingetShowUpdates = "Alleen updates tonen"
+        WingetAllUsers = "Bereik alle gebruikers"
+        WingetSelectAll = "Alles selecteren"
+        WingetDeselectAll = "Alles deselecteren"
+        WingetUpdateSel = "⬆ Selectie bijwerken"
+        WingetUpgradeAll = "Alles bijwerken"
+        WingetChecking = "winget controleren..."
+        WingetReady = "Gereed — klik op Vernieuwen om pakketten te laden"
+        WingetNotFound = "winget niet gevonden. Installeer App Installer uit de Store."
+        WingetNotAvail = "winget niet beschikbaar."
+        WingetRunning = "winget list uitvoeren..."
+        WingetLoadingSub = "Geïnstalleerde pakketten analyseren — dit kan enkele seconden duren"
+        WingetError = "Fout: kan de uitvoer van winget niet ophalen."
+        WingetLoaded = "{0} pakketten geladen"
+        WingetLoadedUpd = "{0} pakketten geladen — {1} update(s) beschikbaar"
+        WingetNoPackages = "Geen pakketten geladen — klik eerst op Vernieuwen"
+        WingetUpdating = "[{0}/{1}] Bijwerken..."
+        WingetInstalling = "Installeren..."
+        WingetDownloading = "Downloaden..."
+        WingetVerifying = "Verifiëren..."
+        WingetDone = "Voltooid: {0} geslaagd"
+        WingetDoneFail = "Voltooid: {0} geslaagd, {1} mislukt"
+        WingetCount = "{0} / {1} pakketten ({2} geselecteerd)"
+        WingetCountUpd = "{0} / {1} pakketten ({2} geselecteerd) — {3} update(s)"
+        WingetTipRefresh = "Geïnstalleerde pakketten opnieuw laden uit winget"
+        WingetTipShowUpd = "Alleen pakketten met beschikbare updates tonen"
+        WingetTipAllUsers = "Bewerkingen op alle gebruikers toepassen (beheerder vereist)"
+        WingetTipSelectAll = "Alle zichtbare pakketten selecteren"
+        WingetTipDeselectAll = "Alle pakketten deselecteren"
+        WingetTipUpdateSel = "Geselecteerde pakketten bijwerken"
+        WingetTipUpgradeAll = "Alle pakketten met beschikbare updates bijwerken"
+        PageWingetSub = "Geïnstalleerde Winget-pakketten en updates beheren"
+        WingetBadgeUpdate = "↑ Update beschikbaar"
+        WingetBadgeDone = "Bijgewerkt ✓"
+        WingetBadgeUpToDate = "✓ Bijgewerkt"
+        WingetHideUpdate = "Update verbergen"
+        WingetShowUpdate = "Update weer tonen"
+        WingetBadgeHidden = "— Verborgen"
+        InstHideApp = "App verbergen"
+        BadgeDownloaded = "GEDOWNLOAD"
+        BadgeFailed = "MISLUKT"
+        BadgeInstalled = "GEÏNSTALLEERD"
+        BadgeMainApp = "HOOFDAPP"
+        BadgeDependency = "AFHANKELIJKHEID"
+        BadgeUninstalled = "VERWIJDERD"
+        PhFetchFilter = "Resultaten filteren..."
+        ChkHideOlder = "Oudere verbergen"
+        FetchEmpty = "Geen pakketten geladen. Selecteer een app of plak hierboven een Microsoft Store-URL en klik op Ophalen."
+        TipFetchFilter = "Opgehaalde pakketten filteren op naam, versie of status"
+        TipHideOlder = "Oudere/verouderde versies uit de lijst verbergen"
+        ChkUpdatesOnly = "Alleen updates"
+        TipUpdatesOnly = "Alleen apps met een beschikbare Store-update tonen"
+        TipClearSearch = "Zoekopdracht wissen"
+        TipInstMore = "Meer acties"
+        TipInstCancel = "De actieve bewerking voor scannen, bijwerken of verwijderen annuleren"
+        TipInstRing = "Selecteer de release-ring voor het zoeken naar updates"
+        InstalledEmpty = "Geen geïnstalleerde apps gevonden voor het huidige filter."
+        CtxInstUpdateOne = "Deze app bijwerken"
+        CtxInstCopyStoreVer = "Store-versie kopiëren"
+        CtxInstToggleCheck = "Selecteren / deselecteren"
+        CtxInstExportList = "Lijst exporteren..."
+        CtxInstSelectUpdatable = "Alleen bij te werken selecteren"
+        CtxInstRestoreHidden = "Verborgen apps herstellen"
+        CtxInstCopyPfns = "Geselecteerde PFN$([char]0x2019)s kopiëren"
+        WingetAllSources = "Alle"
+        WingetEmpty = "Geen Winget-pakketten gevonden voor het huidige filter."
+        WingetMissingAction = "Ga naar Instellingen → Winget bijwerken"
+        WingetUacPrompt = "Beheerdersgoedkeuring (UAC) is nodig om winget te licentiëren.`n`nKeur het Windows-beveiligingsprompt goed dat verschijnt."
+        TipWingetSource = "Pakketten filteren op bron (Alle / winget / msstore)"
+        TipWingetMore = "Meer Winget-acties"
+        TipWingetCancel = "De actieve Winget-bewerking annuleren"
+        CtxWingetUpgradeOne = "Pakket bijwerken"
+        CtxWingetUninstall = "Verwijderen..."
+        CtxWingetInfo = "Pakketinformatie..."
+        CtxWingetCopyId = "Id kopiëren"
+        CtxWingetCopyName = "Naam kopiëren"
+        CtxWingetCopyVer = "Versie kopiëren"
+        CtxWingetCopyCmd = "Update-opdracht kopiëren"
+        CtxWingetSelectUpdatable = "Alleen bij te werken selecteren"
+        CtxWingetExport = "Lijst exporteren..."
+        CtxWingetRestoreHidden = "Verborgen updates herstellen"
+        BtnDlRefresh = "Vernieuwen"
+        BtnDlOpenFolder = "Map openen"
+        BtnDlCleanPart = ".part-bestanden opruimen"
+        BtnDlClear = "Legen"
+        BtnLogCopy = "Log kopiëren"
+        BtnLogClear = "Log wissen"
+        BtnCardInstall = "Installeren"
+        BtnCardOpen = "Map"
+        BtnCardDelete = "Verwijderen"
+        DlFilesHdr = "BESTANDEN"
+        DlTotalSizeHdr = "TOTALE GROOTTE"
+        DlFolderHdr = "GEDOWNLOAD"
+        TipDlRefresh = "De lijst met gedownloade bestanden vernieuwen"
+        TipDlOpenFolder = "De downloadmap in Verkenner openen"
+        TipDlCleanPart = "Onvolledige .part-downloads verwijderen"
+        TipLogCopy = "Het installatielog naar het klembord kopiëren"
+        TipLogClear = "De uitvoer van het installatielog wissen"
+        PhHistorySearch = "Geschiedenis doorzoeken..."
+        HistFilterAll = "Alles"
+        HistFilterDownloaded = "Gedownload"
+        HistFilterInstalled = "Geïnstalleerd"
+        HistFilterFailed = "Mislukt"
+        HistFilterUninstalled = "Verwijderd"
+        BtnHistoryExport = "Exporteren"
+        BtnHistoryClear = "Legen"
+        TipHistorySearch = "Geschiedenisitems filteren op pakketnaam of resultaat"
+        TipHistoryFilter = "Geschiedenis filteren op actieresultaat"
+        TipHistoryExport = "De geschiedenis als CSV of JSON exporteren"
+        TipHistoryClear = "Alle geschiedenisitems verwijderen"
+        CtxHistCopyName = "Pakketnaam kopiëren"
+        CtxHistCopyDetails = "Details kopiëren"
+        CtxHistFetchAgain = "Opnieuw ophalen"
+        CtxHistRemove = "Item verwijderen"
+        SetWingetHdr = "WINGET-HULPMIDDELEN"
+        SetWingetUpdate = "Winget bijwerken"
+        SetWingetUpdateSub = "Winget (App Installer) bijwerken naar de nieuwste versie om hashmeldingen te voorkomen"
+        SetWingetUpdateBtn = "⬆ Bijwerken"
+        SetWingetVersion = "Geïnstalleerde versie"
+        SetWingetCheckBtn = "↻ Controleren"
+        SetWingetChecking = "⟳ Controleren..."
+        SetWingetNotFound = "Niet gevonden"
+        SetWingetError = "Fout"
+        SetWingetUpdating = "Bijwerken..."
+        SetWingetStep1Start = "⟳ Stap 1/4 — starten..."
+        SetWingetStep1 = "⟳ Stap 1/4 — upgrade via de winget-bron proberen..."
+        SetWingetStep2 = "⟳ Stap 2/4 — proberen via de msstore-bron..."
+        SetWingetStep3 = "⟳ Stap 3/4 — proberen via Store-product-id..."
+        SetWingetStep4 = "⟳ Stap 4/4 — nieuwste versie van GitHub downloaden..."
+        SetWingetStep1Of1 = "⟳ Stap 1/1 — nieuwste versie van GitHub downloaden..."
+        SetWingetNotInstalledGh = "⟳ Winget is niet geïnstalleerd — installeren van GitHub..."
+        SetWingetSuccess = "✔ Winget succesvol bijgewerkt! Herstart de app."
+        SetWingetSuccessStore = "✔ Winget (msstore) bijgewerkt! Herstart de app."
+        SetWingetSuccessGh = "✔ Winget {0} geïnstalleerd/bijgewerkt van GitHub! Herstart de app."
+        SetWingetFailBundle = "✘ Geen .msixbundle gevonden in de nieuwste GitHub-release."
+        SetWingetFailGh = "✘ Installatie van GitHub mislukt: {0}"
+        SetWingetFailManual = "✘ Installeer/werk App Installer handmatig bij via de Microsoft Store."
+        SetWingetInstalling = "⟳ Download voltooid, pakket installeren..."
+        SetWingetDownloading = "Downloaden"
+        SetWingetRepair = "Winget repareren"
+        SetWingetRepairSub = "App Installer opnieuw registreren en het gebruikers-PATH herstellen zodat winget werkt in CMD en PowerShell"
+        SetWingetRepairBtn = "⚙ Repareren"
+        SetWingetRepairing = "⟳ winget repareren..."
+        SetWingetRepairDone = "✔ Winget repareren voltooid — {0}"
+        SetWingetRepairFail = "✘ Winget repareren mislukt: {0}"
+        SetWingetRepairStep1 = "⟳ Stap 1/3 — App Installer opnieuw registreren..."
+        SetWingetRepairStep2 = "⟳ Stap 2/3 — gebruikers-PATH herstellen..."
+        SetWingetRepairStep3 = "⟳ Stap 3/3 — winget verifiëren..."
+        SetWingetAutoRepair = "Automatisch Winget repareren"
+        SetWingetAutoRepairSub = "App Installer opnieuw registreren en het PATH automatisch herstellen wanneer winget kapot of afwezig is"
+        TipAutoRepairWinget = "Bij het starten automatisch winget repareren als winget niet gevonden wordt of mislukt"
+        BtnOpenDlFolderShort = "Openen"
+        BtnOpenSettingsFolder = "Instellingenmap"
+        BtnResetSettings = "Standaardwaarden herstellen"
+        BtnRestoreHidden = "Verborgen herstellen"
+        BtnRestoreHiddenCount = "Verborgen herstellen ({0})"
+        SettingsSavedMsg = "✓ Instellingen opgeslagen"
+        ResetSettingsTitle = "Instellingen resetten"
+        ResetSettingsMsg = "Alle app-instellingen terugzetten naar de standaardwaarden?"
+        RestoreHiddenDone = "{0} verborgen item(s) hersteld."
+        RestoreHiddenNone = "Geen verborgen apps of updates om te herstellen."
+        TipSetLang = "De taal van de interface wijzigen"
+        TipSetTheme = "Het kleurthema van de app kiezen"
+        TipSetOverlay = "Kies een subtiele achtergrondpatroonoverlay"
+        TipSetDlFolder = "Kies de standaardmap voor gedownloade pakketten"
+        TipSetOpenDlFolder = "De huidige downloadmap in Verkenner openen"
+        TipSetArch = "Standaard doel-CPU-architectuur voor Store-aanvragen"
+        TipSetRing = "Standaard Microsoft Store-release-ring"
+        TipSetForceReinstall = "De bestaande app verwijderen voordat opnieuw wordt geïnstalleerd"
+        TipSetDeleteAfterInstall = "Pakketbestanden na een geslaagde installatie verwijderen"
+        TipOpenSettingsFolder = "De map met settings.json openen"
+        TipResetSettings = "Alle voorkeuren terugzetten naar fabriekswaarden"
+        TipRestoreHidden = "Alle verborgen apps en Winget-updates weer tonen"
+        TipUpdateWinget = "Winget (App Installer) bijwerken of installeren"
+        TipCheckWinget = "De momenteel geïnstalleerde Winget-versie controleren"
+        TipRepairWinget = "App Installer opnieuw registreren, het gebruikers-PATH herstellen en controleren of winget in elke terminal werkt"
+        TipNavFetch = "Microsoft Store-pakketten ophalen en downloaden (Ctrl+1)"
+        TipNavInstalled = "Geïnstalleerde Store-apps en updates beheren (Ctrl+2)"
+        TipNavWinget = "Winget-pakketten en updates beheren (Ctrl+3)"
+        TipNavDownloads = "Gedownloade pakketbestanden en installatielog bekijken (Ctrl+4)"
+        TipNavHistory = "Recente geschiedenis van downloads en installaties bekijken (Ctrl+5)"
+        TipNavSettings = "Vormgeving, mappen en hulpmiddelen configureren (Ctrl+6)"
+        SelectVerTitle = "Versie selecteren"
+        SelectVerSub = "Kies een pakketversie voor {0}:"
+        SelectVerColType = "Type"
+        SelectVerColArch = "Arch."
+        SelectVerApply = "Selecteren"
+        SelectVerNoAlt = "Geen andere versie gevonden voor dit pakket in de huidige resultaten."
+        CopiedToClipboard = "Gekopieerd: {0}"
+        CopyFailed = "Kopiëren naar klembord mislukt: {0}"
+        DownloadAllConfirmTitle = "Alle pakketten downloaden"
+        DownloadAllConfirmMsg = "Deze lijst bevat {0} oudere versie(s). Klik op Ja om Nieuwste + afhankelijkheden ({1} items) te downloaden, of op Nee om ALLE {2} items te downloaden."
+        DlCleanPartDone = "{0} onvolledig .part-bestand(en) verwijderd."
+        DlCleanPartNone = "Geen onvolledige .part-bestanden gevonden."
+        DlCardDeleteTitle = "Gedownload bestand verwijderen"
+        DlCardDeleteMsg = "$([char]0x2018){0}$([char]0x2019) definitief verwijderen?"
+        DlCardDeleted = "Verwijderd: {0}"
+        TipDlClear = "Alle bestanden uit de downloadmappen verwijderen en de lijst legen"
+        DlClearTitle = "Downloads legen"
+        DlClearMsg = "De {0} bestand(en) definitief uit de downloadmappen verwijderen? Onomkeerbaar."
+        DlCleared = "{0} bestand(en) uit de downloadmappen verwijderd."
+        DlClearEmpty = "Geen bestanden gevonden in de downloadmappen."
+        DlClearBusy = "Er is een download bezig. Even geduld."
+        HistoryClearTitle = "Geschiedenis legen"
+        HistoryClearMsg = "Alle geschiedenisitems verwijderen? Onomkeerbaar."
+        HistoryCleared = "Geschiedenis geleegd."
+        HistoryExportTitle = "Geschiedenis exporteren"
+        HistoryNoData = "Geen geschiedenisitems om te exporteren."
+        WingetUpgradeAllTitle = "Alle pakketten bijwerken"
+        WingetUpgradeAllMsg = "De {0} pakketten met beschikbare updates bijwerken?"
+        WingetUninstallTitle = "Winget-pakket verwijderen"
+        WingetUninstallMsg = "$([char]0x2018){0}$([char]0x2019) ({1}) verwijderen?"
+        WingetUninstalling = "{0} verwijderen..."
+        WingetUninstallOk = "Verwijderd: {0}"
+        WingetUninstallFail = "Verwijderen van {0} mislukt: {1}"
+        WingetInfoTitle = "Pakketinformatie"
+        WingetInfoLoading = "Informatie over {0} laden..."
+        WingetExportTitle = "Winget-pakketten exporteren"
+        WingetExportNoData = "Geen Winget-pakketten om te exporteren."
+        WingetHideDone = "Update verborgen voor $([char]0x2018){0}$([char]0x2019)."
+        WingetUnhideDone = "Zichtbaarheid van update hersteld voor $([char]0x2018){0}$([char]0x2019)."
+        WingetHashFailHint = "Onjuiste hash: de nieuwe poging zonder beheerder is mislukt. Werk Winget bij via Instellingen → Winget bijwerken."
+        StoreOpenFailed = "Microsoft Store kan niet worden geopend: {0}"
+        BrowseAddedMsg = "{0} bestand(en) toegevoegd: {1} apps, {2} afhankelijkheden"
+        FetchFoundMsg = "{0} pakket(ten) gevonden [arch={1}, ring={2}]"
+        FetchNoArchMsg = "Geen pakketten gevonden voor architectuur $([char]0x2018){0}$([char]0x2019). Probeer x64, ARM64 of een andere architectuur."
+        EasterEggTitle = "Verrassing! Je hebt het easter egg gevonden."
+        EasterEggSub = "Klik ergens om te sluiten"
+        DlReadyMsg = "{0}/{1} bestand(en) gereed -> {2}"
+        DlDoneMsg = "{0}/{1} gedownload -> {2}"
+        DlDoneFailMsg = "{0}/{1} gedownload, {2} mislukt -> {3}"
+        DlCancelledMsg = "Download geannuleerd ({0}/{1} voltooid)."
+        OpCancelledMsg = "Bewerking geannuleerd."
+        ScanCancelledMsg = "Scan geannuleerd."
+        UninstallCancelledMsg = "Verwijderen geannuleerd ({0} verwijderd)."
+        RingChangedHint = "Ring gewijzigd naar {0} — klik op Opnieuw scannen om Store-versies te vernieuwen."
+        InstNoUpdatable = "Geen bij te werken apps in de huidige lijst."
+        InstSelectedUpdatable = "{0} bij te werken app(s) geselecteerd."
+        InstNoSelectedPfns = "Geen apps geselecteerd om PFN$([char]0x2019)s te kopiëren."
+        InstCopiedPfns = "{0} PFN$([char]0x2019)s naar het klembord gekopieerd."
+        WgSelectedUpdatable = "{0} bij te werken pakket(ten) geselecteerd."
+        WgNoUpdatable = "Geen bij te werken pakketten in de huidige lijst."
+        NoDownloadableSel = "Geen downloadbare webpakketten geselecteerd."
+        BtnOpenInstalledApp = "App openen"
+        TipOpenInstalledApp = "De geïnstalleerde app starten"
+        CtxLaunchApp = "Geïnstalleerde app openen"
+        LaunchAppFailed = "Kan {0} niet starten: {1}"
+        DlCompleteTitle = "Download voltooid"
+        DlCompleteDlgMsg = "{0}/{1} pakket(ten) succesvol gedownload."
+        DlReadyDlgMsg = "Alle {0}/{1} pakketten zijn al gedownload en gereed."
+        DlCompleteFailTitle = "Download voltooid met problemen"
+        DlCompleteFailDlgMsg = "{0}/{1} pakket(ten) gedownload, {2} mislukt."
+        DlCompleteFolderInfo = "Map: {0}"
+        BtnInstallNow = "Nu installeren"
+        PkgTitleLatest = "Toepassing"
+        PkgTitleDep = "Afhankelijkheden"
+        PkgTitleOld = "Oudere versies"
+        SettingsApplied = "Instellingen toegepast."
+        RgEmptyResponse = "rg-adguard gaf een leeg antwoord. Controleer URL/netwerk."
+        RgNoPackages = "rg-adguard vond geen pakketten voor deze URL/ring. Probeer een andere ring of controleer de URL."
+        UnitSpeedSuffix = "/s"
+        UnitMinuteShort = "min"
+        UnitSecondShort = "s"
+        UnitSpeedMB = "MB/s"
+        NoFailedRetry = "Geen mislukte items om opnieuw te proberen."
+        InstallingProgressFmt = "Installeren ({0}/{1}): {2} · {3} %"
+        InstallerErrorPrefix = "Fout van installatieprogramma"
+        InstallFailedPrefix = "Installatie mislukt"
+        RemovingLegacyFmt = "Oudere versie verwijderen: {0}"
+        StoreServicesStoppedMsg = "Sommige services die de Microsoft Store nodig heeft, zijn gestopt:`n`n{0}`n`nZe automatisch starten voordat je doorgaat?"
+        RequiresBuildFmt = "Build {0} vereist (huidig: {1})"
+        UnknownErrorHex = "Onbekende fout ({0})"
+        WingetBatchCancelledSome = "Geannuleerd. {0} pakketten bijgewerkt."
+        WingetBatchCancelled = "Bijwerken geannuleerd."
+    }
+    RU = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Получить пакеты"
+        NavInstalled = "Установлено"
+        NavDownloads = "Загрузки"
+        NavSettings = "Параметры"
+        NavHistory = "Журнал"
+        NavWinget = "Winget"
+        PageFetch = "Запрос пакетов Store"
+        PageFetchSub = "Вставьте ссылку Microsoft Store, ID продукта или имя семейства пакетов"
+        PageInstalled = "Установленные приложения"
+        PageInstSub = "Локально установленные пакеты MSIX / APPX"
+        PageDownloads = "Загрузки"
+        PageDlSub = "Ранее загруженные файлы пакетов"
+        PageSettings = "Параметры"
+        PageSetSub = "Настройки и значения приложения по умолчанию"
+        PageHistory = "Журнал"
+        PageHistSub = "Недавняя история запросов и установок"
+        LblUrl = "Ссылка Microsoft Store или ID продукта (необязательно)"
+        LblFieldPackage = "Имя пакета / ID продукта"
+        LblFieldArch = "Архитектура"
+        LblFieldRing = "Канал выпуска"
+        BtnFetch = "Получить"
+        BtnSelectAll = "Выбрать все"
+        BtnDeselectAll = "Снять выбор"
+        BtnDownloadAll = "Загрузить все"
+        BtnBrowse = "Добавить локальный файл"
+        BtnReset = "Сбросить"
+        BtnDownload = "Загрузить"
+        BtnInstall = "Установить"
+        BtnOpenFolder = "Открыть папку загрузок"
+        StatusReady = "Готово"
+        StatusFetch = "Получение сведений о пакете..."
+        StatusNoUrl = "Введите ссылку или ID продукта."
+        BtnLang = "RU"
+        FetchHint = "Вставьте имя приложения, ID продукта (9N…), PackageFamilyName или ссылку apps.microsoft.com"
+        PhSearchCapsule = "Имя пакета, ID продукта или ссылка Store..."
+        LblDepsHdr = "Зависимости"
+        PaidWarnTitle = "Платный пакет Microsoft Store ({0})"
+        PaidWarnTitleNoPrice = "Платный пакет Microsoft Store"
+        PaidWarnBody = "Это приложение указано в Microsoft Store как платное. Без лицензии, приобретённой для вашей учётной записи Microsoft, запуск после установки завершится ошибкой 0x803F8001. Если существует бесплатная настольная версия, установите её на вкладке Winget или на сайте разработчика."
+        PaidWarnTrialNote = " (Страница бесплатной пробной версии не даёт лицензию на полный пакет.)"
+        BtnOpenStoreShort = "Открыть Store"
+        PaidDlgTitle = "Платное приложение Microsoft Store"
+        PaidDlgMsgDownload = "$([char]0x00AB){0}$([char]0x00BB), похоже, является платным приложением Microsoft Store{1}. Всё равно загрузить?"
+        PaidDlgMsgInstall = "$([char]0x00AB){0}$([char]0x00BB), похоже, является платным приложением Microsoft Store{1}. Всё равно установить?"
+        PaidDlgDetails = "Локальная установка (sideloading) платного пакета MSIX/APPX не обходит лицензию Microsoft Store. Если приложение не принадлежит вашей учётной записи, Windows заблокирует запуск с ошибкой 0x803F8001. Проверьте вкладку Winget или официальный сайт, если доступен бесплатный настольный установщик."
+        StatusCheckingPaid = "Проверка цены/лицензии Microsoft Store..."
+        StatusPaidCancelled = "Загрузка отменена (платное приложение Microsoft Store)."
+        LblDepsSummary = "Пакетов: {0} · {1}"
+        LblDepsSummary1 = "Пакетов: {0} · {1}"
+        BtnDepsRemoveAll = "Снять выбор"
+        BtnDepsSelectAll = "Выбрать все"
+        LblOlderSummary = "Старые версии ({0}) · {1}"
+        BtnOlderShow = "Показать"
+        BtnOlderHide = "Скрыть"
+        LblSelectedFmt = "Выбрано: {0}"
+        LblConn = "Подключено"
+        BtnUninstallSelected = "Удалить выбранные"
+        BtnUpdateSelected = "Обновить выбранные"
+        BtnRescan = "Повторить сканирование"
+        BtnExportList = "Экспорт списка"
+        ExportDialogTitle = "Экспорт списка установленных приложений"
+        ExportFilterCsv = "Файлы CSV (*.csv)|*.csv"
+        ExportFilterJson = "Файлы JSON (*.json)|*.json"
+        ExportSuccess = "Экспортировано приложений: {0} → {1}"
+        ExportError = "Не удалось выполнить экспорт: {0}"
+        ExportNoData = "Нет данных приложений для экспорта. Сначала запустите сканирование."
+        ChkSelectAllInst = "Выбрать все"
+        ChkShowSystemApps = "Показывать системные приложения"
+        LblRing = "Канал:"
+        LblInstall = "Установка:"
+        RadAllUsers = "Все пользователи"
+        RadCurrentUser = "Текущий пользователь"
+        ColApplication = "Приложение"
+        ColInstalled = "Установленная версия"
+        ColStore = "Версия Store"
+        ColAvailable = "Доступно"
+        ColSource = "Источник"
+        ColStatus = "Состояние"
+        ColVersion = "Версия"
+        ColSize = "Размер"
+        ColPackage = "Пакет"
+        CtxCopyName = "Копировать имя файла"
+        CtxCopyVersion = "Копировать версию"
+        CtxCopyUrl = "Копировать ссылку для загрузки"
+        CtxCopyStoreId = "Копировать ID Store"
+        CtxSelectVer = "Выбрать версию..."
+        CtxFileInfo = "Сведения о файле..."
+        CtxOpenUrl = "Открыть ссылку в браузере"
+        CtxOpenStore = "Открыть в Microsoft Store"
+        CtxOpenFolder = "Открыть папку загрузок"
+        CtxRetryDl = "Повторить загрузку"
+        CtxToggle = "Выбрать / снять выбор"
+        CtxInstUninstall = "Удалить приложение"
+        CtxInstCopyPfn = "Копировать PackageFamilyName"
+        CtxInstCopyName = "Копировать имя"
+        CtxInstCopyVer = "Копировать установленную версию"
+        CtxInstOpenStore = "Открыть в Microsoft Store"
+        CtxInstOpenFolder = "Открыть папку установки"
+        BadgeLatest = "ПОСЛЕДНЯЯ"
+        BadgeDep = "DEP"
+        BadgeOlder = "УСТАРЕВШАЯ"
+        BadgeUpToDate = "АКТУАЛЬНАЯ"
+        BadgeUpdateAvailable = "ДОСТУПНО ОБНОВЛЕНИЕ"
+        BadgeAhead = "НОВЕЕ"
+        BadgeChecking = "ПРОВЕРКА"
+        BadgeSystem = "СИСТЕМНОЕ"
+        BadgeNA = "Н/Д"
+        BadgeUnknown = "НЕИЗВЕСТНО"
+        BadgeReady = "ГОТОВО"
+        BadgeQueued = "В ОЧЕРЕДИ"
+        BadgeExists = "ЕСТЬ"
+        BadgeComplete = "ЗАВЕРШЕНО"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "Найдено приложений: {0}"
+        StatusUpdatesAvail = "Доступно обновлений: {0}"
+        StatusFetching = "[{0}/{1}] Получение версий Store..."
+        StatusDoneSummary = "Готово (актуально: {0}, обновлений: {1}, н/д: {2})"
+        StatusCheckComplete = "Проверка версий Store завершена. Доступно обновлений: {0}."
+        StatusInstFound = "Найдено установленных приложений: {0} — получение версий Store..."
+        StatusScanning = "Сканирование..."
+        SetGeneral = "ОБЩИЕ"
+        SetDownloads = "ЗАГРУЗКИ"
+        SetInstall = "УСТАНОВКА"
+        SetAbout = "О ПРОГРАММЕ"
+        SetUpdateLabel = "ОБНОВЛЕНИЕ"
+        SetUpdateCheckBtn = "Проверить"
+        SetUpdateNowBtn = "Обновить"
+        TipCheckAppUpdate = "Проверить более новую версию на GitHub"
+        TipUpdateNow = "Загрузить и установить последнюю версию"
+        UpdateStatusIdle = "Текущая версия: v{0}"
+        UpdateStatusChecking = "Проверка обновлений..."
+        UpdateStatusLatest = "Актуально — v{0} — последняя версия."
+        UpdateStatusNew = "Доступна новая версия: v{0}"
+        UpdateStatusFailed = "Не удалось проверить обновления: {0}"
+        UpdateStatusNoRelease = "На GitHub пока нет опубликованных выпусков."
+        UpdateDownloading = "Загрузка v{0}..."
+        UpdateStatusReady = "v{0} загружена — перезапустите приложение, чтобы применить."
+        UpdateReadyTitle = "Обновление готово"
+        UpdateReadyMsg = "Версия {0} загружена. Перезапустить приложение сейчас, чтобы применить её?"
+        UpdateAutoPromptMsg = "Доступна версия {0}. Загрузить и установить сейчас?"
+        UpdateStatusDisabled = "Проверка обновлений отключена в параметрах."
+        SetUpdateChecksLabel = "Проверка обновлений"
+        SetUpdateChecksSub = "Искать новую версию на GitHub при запуске и спрашивать перед загрузкой"
+        SetLangLabel = "Язык"
+        SetLangSub = "Язык интерфейса"
+        SetThemeLabel = "Тема"
+        SetThemeSub = "Выбор из 15 разных тем"
+        SetFontLabel = "Семейство шрифтов"
+        SetFontSub = "Выберите шрифт интерфейса"
+        SetFontSizeLabel = "Размер шрифта"
+        SetFontSizeSub = "Настроить общий масштаб текста"
+        SetTextToneLabel = "Оттенок текста"
+        SetTextToneSub = "Тонкая настройка контраста и теплоты текста"
+        FontSizeSmall = "Малый"
+        FontSizeNormal = "Обычный"
+        FontSizeLarge = "Большой"
+        FontSizeXLarge = "Очень большой"
+        TextToneDefault = "По умолчанию темы"
+        TextToneHighContrast = "Высокий контраст"
+        TextToneSoftWarm = "Мягкий / тёплый"
+        TextToneCoolCrisp = "Холодный / чёткий"
+        TextToneAccent = "С оттенком акцента"
+        SetWaveLabel = "Фоновая накладка"
+        SetWaveSub = "Выберите ненавязчивый визуальный фоновый эффект"
+        SetAnimLabel = "Анимация загрузки"
+        SetAnimSub = "Стиль индикатора при сканировании $([char]0x00AB)Установлено$([char]0x00BB) / Winget"
+        AnimSpinner = "Спиннер (вращение)"
+        AnimDots = "Точки (прыгающие)"
+        AnimProgress = "Полоса прогресса"
+        AnimNone = "Нет (только текст)"
+        SetViewLabel = "Вид приложений по умолчанию"
+        SetViewSub = "Список или сетка (карточки) для вкладок $([char]0x00AB)Установлено$([char]0x00BB) и Winget"
+        ViewList = "Список"
+        ViewGrid = "Сетка (карточки)"
+        OverlayNone = "Нет"
+        OverlayWave = "Волна"
+        OverlayGrid = "Сетка"
+        SetDlFolderLabel = "Папка загрузок по умолчанию"
+        SetArchLabel = "Архитектура"
+        SetArchSub = "Архитектура пакета по умолчанию"
+        SetRingLabel = "Канал по умолчанию"
+        SetRingSub = "Канал выпуска Store"
+        SetForceReinstallLabel = "Принудительная переустановка"
+        SetForceReinstallSub = "Удалить существующую версию перед установкой (всегда переустанавливать)"
+        SetDeleteAfterInstallLabel = "Удалять после установки"
+        SetDeleteAfterInstallSub = "Удалять загруженный файл пакета после успешной установки"
+        SetAutoInstallLabel = "Автоустановка после загрузки"
+        SetAutoInstallSub = "Автоматически начинать установку после завершения загрузки"
+        SetShowInstallPopupLabel = "Показывать результат установки"
+        SetShowInstallPopupSub = "Показывать окно $([char]0x00AB)ОК / Открыть приложение$([char]0x00BB) после установки"
+        SetApplyBtn = "Применить параметры"
+        SetRuntimeLabel = "СРЕДА"
+        SetTargetOSLabel = "ЦЕЛЕВАЯ СИСТЕМА"
+        DlgOK = "ОК"
+        DlgCancel = "Отмена"
+        DlgYes = "Да"
+        DlgNo = "Нет"
+        BtnChangeDlFolder = "Изменить"
+        DlOverallProgress = "ОБЩИЙ ПРОГРЕСС"
+        DlSpeed = "СКОРОСТЬ"
+        DlETA = "ОСТАЛОСЬ ВРЕМЕНИ"
+        DlQueued = "В ОЧЕРЕДИ"
+        DlInstallerLog = "ЖУРНАЛ УСТАНОВЩИКА"
+        DlNoActivity = "Пока нет активности."
+        ColTime = "Время"
+        ColResult = "Результат"
+        BtnCancel = "✕ Отмена"
+        BtnCancelDownload = "Отменить загрузку"
+        BtnCancelling = "Отмена..."
+        PhUrl = "Вставьте ссылку Store, ID продукта или PackageFamilyName"
+        PhInstSearch = "Фильтр установленных приложений..."
+        HistoryEmpty = "Журнал пуст. Установленные или загруженные пакеты появятся здесь."
+        DlEmpty = "Загруженные пакеты не найдены. Получите и загрузите пакеты на вкладке $([char]0x00AB)Получить пакеты$([char]0x00BB)."
+        StatusUpdateQueue = "Обновление {0}/{1}: получение {2}..."
+        StatusUpdateQueueDone = "Очередь обновлений завершена: успешно {0}/{1}"
+        StatusUpdateQueueFinished = "Очередь обновлений завершена."
+        StatusUpdateQueueProcessed = "Успешных обновлений: {0} из {1}"
+        UpdateQueueTitle = "Обновления завершены"
+        UpdateQueueConfirmMsg = "Поставить {0} приложений в очередь на обновление через вкладку $([char]0x00AB)Получить$([char]0x00BB)?"
+        UpdateQueueConfirmSub = "Каждое приложение будет по очереди получено, загружено и установлено."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Обновить выбранные"
+        NoSelectionTitle = "Ничего не выбрано"
+        NoSelectionMsg = "Приложения не выбраны. Сначала установите флажки рядом с приложениями с пометкой $([char]0x00AB){0}$([char]0x00BB)."
+        NoSelectionUninstall = "Приложения не выбраны. Сначала установите флажки рядом с приложениями, которые нужно удалить."
+        AdminTitle = "Рекомендуются права администратора"
+        AdminMsgUpdate = "Удаление для ВСЕХ пользователей требует прав администратора.`n`nБез прав администратора будет удалена только установка текущего пользователя."
+        AdminContinue = "Всё равно продолжить?"
+        AdminMsgInstall = "Установка работает лучше с правами администратора.`n`nБез прав администратора будет работать только установка для $([char]0x00AB)текущего пользователя$([char]0x00BB)."
+        UninstallTitle = "Удалить приложение"
+        UninstallMsg = "$([char]0x00AB){0}$([char]0x00BB) будет полностью удалено с компьютера."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Удалить выбранные"
+        UninstallSelectedMsg = "Удалить приложений: {0}? Это действие нельзя отменить."
+        UninstallResultTitle = "Результат удаления"
+        UninstallResultMsg = "Удаление завершено."
+        UninstallSuccess = "Успешно: {0}"
+        UninstallFailed = "Не удалось: {0}"
+        InstallResultTitle = "Результат установки"
+        InstallResultSuccess = "Успешно установлено пакетов: {0}."
+        InstallResultIssues = "Установка завершена с проблемами."
+        InstallResultDetails = "Успешно: {0}`nНе удалось: {1}`n`nПодробности в списке."
+        MissingDepsTitle = "Отсутствуют зависимости"
+        MissingDepsMsg = "Пакету $([char]0x00AB){0}$([char]0x00BB) требуются отсутствующие зависимости. Всё равно установить?"
+        NoPackagesTitle = "Нет пакетов"
+        NoPackagesMsg = "Устанавливаемые пакеты не найдены."
+        NoPackagesDetails = "Поиск .appx / .msix / .appxbundle / .msixbundle / .exe / .msi в:`n{0}"
+        FileInfoTitle = "Сведения о файле"
+        FileInfoMsg = "Сведения о пакете:"
+        SelectVerMsg = "Выберите другую версию этого пакета из полученных результатов."
+        DlFolderNotFound = "Папка загрузок не найдена: {0}"
+        BtnRetryFailed = "Повторить неудачные"
+        RetryAttempt = "Попытка {0}/{1}"
+        RetryWait = "Ожидание {0} с..."
+        TipFetch = "Получить список пакетов из Microsoft Store (Enter)"
+        TipSelectAll = "Отметить все пакеты в списке"
+        TipDeselectAll = "Снять отметки со всех пакетов"
+        TipDownloadAll = "Выбрать все и начать загрузку"
+        TipBrowse = "Выбрать локальные файлы пакетов .appx/.msix"
+        TipReset = "Очистить все результаты и отменить текущие операции"
+        TipDownload = "Загрузить отмеченные пакеты в папку загрузок"
+        TipInstall = "Установить загруженные пакеты на этот компьютер"
+        TipOpenFolder = "Открыть папку загрузок в Проводнике"
+        TipCancel = "Отменить текущую операцию получения, загрузки или установки"
+        TipRescan = "Повторно просканировать установленные приложения и обновить версии Store"
+        TipUpdateSelected = "Обновить отмеченные приложения с более новой версией Store"
+        TipUninstallSelected = "Удалить отмеченные приложения с этого компьютера"
+        TipViewGrid = "Переключиться на вид сетки (карточки)"
+        TipViewList = "Переключиться на вид списка"
+        TipExportList = "Экспортировать список установленных приложений в CSV или JSON"
+        TipSelectAllInst = "Отметить или снять отметки со всех установленных приложений"
+        TipShowSystem = "Включить системные компоненты Windows в список"
+        TipTheme = "Переключиться на следующую тему"
+        TipThemeNext = "Переключиться на тему {0}"
+        TipMinimize = "Свернуть"
+        TipMaximize = "Развернуть"
+        TipRestore = "Восстановить"
+        TipClose = "Закрыть"
+        TipRetryFailed = "Повторить загрузку неудачных пакетов"
+        TipLang = "Сменить язык (нажмите для перебора)"
+        TipCmbPackage = "Введите или выберите PackageFamilyName, ID продукта или ссылку Store"
+        TipCmbArch = "Выберите архитектуру процессора для получаемого пакета"
+        TipCmbRing = "Выберите канал выпуска Store (Retail = стабильный)"
+        TipTxtUrl = "Вставьте здесь ссылку Microsoft Store или ID продукта"
+        TipInstalledSearch = "Введите, чтобы отфильтровать установленные приложения по имени"
+        WingetSearchPh = "Поиск установленных пакетов..."
+        WingetRefresh = "⟳ Обновить"
+        WingetShowUpdates = "Только обновления"
+        WingetAllUsers = "Область: все пользователи"
+        WingetSelectAll = "Выбрать все"
+        WingetDeselectAll = "Снять выбор"
+        WingetUpdateSel = "⬆ Обновить выбранные"
+        WingetUpgradeAll = "Обновить все"
+        WingetChecking = "Проверка winget..."
+        WingetReady = "Готово — нажмите $([char]0x00AB)Обновить$([char]0x00BB), чтобы загрузить пакеты"
+        WingetNotFound = "winget не найден. Установите App Installer из Store."
+        WingetNotAvail = "winget недоступен."
+        WingetRunning = "Выполняется winget list..."
+        WingetLoadingSub = "Анализ установленных пакетов — это может занять несколько секунд"
+        WingetError = "Ошибка: не удалось получить вывод winget."
+        WingetLoaded = "Загружено пакетов: {0}"
+        WingetLoadedUpd = "Загружено пакетов: {0} — доступно обновлений: {1}"
+        WingetNoPackages = "Пакеты не загружены — сначала нажмите $([char]0x00AB)Обновить$([char]0x00BB)"
+        WingetUpdating = "[{0}/{1}] Обновление..."
+        WingetInstalling = "Установка..."
+        WingetDownloading = "Загрузка..."
+        WingetVerifying = "Проверка..."
+        WingetDone = "Готово: успешно {0}"
+        WingetDoneFail = "Готово: успешно {0}, с ошибкой {1}"
+        WingetCount = "Пакетов: {0} / {1} (выбрано: {2})"
+        WingetCountUpd = "Пакетов: {0} / {1} (выбрано: {2}) — обновлений: {3}"
+        WingetTipRefresh = "Повторно загрузить установленные пакеты из winget"
+        WingetTipShowUpd = "Показывать только пакеты с доступными обновлениями"
+        WingetTipAllUsers = "Применять операции ко всем пользователям (требуется админ)"
+        WingetTipSelectAll = "Выбрать все видимые пакеты"
+        WingetTipDeselectAll = "Снять выбор со всех пакетов"
+        WingetTipUpdateSel = "Обновить выбранные пакеты"
+        WingetTipUpgradeAll = "Обновить все пакеты с доступными обновлениями"
+        PageWingetSub = "Управление установленными пакетами Winget и обновлениями"
+        WingetBadgeUpdate = "↑ Доступно обновление"
+        WingetBadgeDone = "Обновлено ✓"
+        WingetBadgeUpToDate = "✓ Актуально"
+        WingetHideUpdate = "Скрыть обновление"
+        WingetShowUpdate = "Снова показать обновление"
+        WingetBadgeHidden = "— Скрыто"
+        InstHideApp = "Скрыть приложение"
+        BadgeDownloaded = "ЗАГРУЖЕНО"
+        BadgeFailed = "ОШИБКА"
+        BadgeInstalled = "УСТАНОВЛЕНО"
+        BadgeMainApp = "ОСНОВНОЕ ПРИЛОЖЕНИЕ"
+        BadgeDependency = "ЗАВИСИМОСТЬ"
+        BadgeUninstalled = "УДАЛЕНО"
+        PhFetchFilter = "Фильтр результатов..."
+        ChkHideOlder = "Скрыть старые"
+        FetchEmpty = "Пакеты не загружены. Выберите приложение или вставьте ссылку Microsoft Store выше и нажмите $([char]0x00AB)Получить$([char]0x00BB)."
+        TipFetchFilter = "Фильтровать полученные пакеты по имени, версии или состоянию"
+        TipHideOlder = "Скрыть из списка старые/устаревшие версии"
+        ChkUpdatesOnly = "Только обновления"
+        TipUpdatesOnly = "Показывать только приложения с доступным обновлением Store"
+        TipClearSearch = "Очистить поиск"
+        TipInstMore = "Дополнительные действия"
+        TipInstCancel = "Отменить активную операцию сканирования, обновления или удаления"
+        TipInstRing = "Выберите канал выпуска для поиска обновлений"
+        InstalledEmpty = "Нет установленных приложений, соответствующих текущему фильтру."
+        CtxInstUpdateOne = "Обновить это приложение"
+        CtxInstCopyStoreVer = "Копировать версию Store"
+        CtxInstToggleCheck = "Выбрать / снять выбор"
+        CtxInstExportList = "Экспорт списка..."
+        CtxInstSelectUpdatable = "Выбрать только обновляемые"
+        CtxInstRestoreHidden = "Восстановить скрытые приложения"
+        CtxInstCopyPfns = "Копировать выбранные PFN"
+        WingetAllSources = "Все"
+        WingetEmpty = "Нет пакетов Winget, соответствующих текущему фильтру."
+        WingetMissingAction = "Перейдите в $([char]0x00AB)Параметры$([char]0x00BB) → $([char]0x00AB)Обновить Winget$([char]0x00BB)"
+        WingetUacPrompt = "Для лицензирования winget требуется подтверждение администратора (UAC).`n`nПодтвердите появившееся окно безопасности Windows."
+        TipWingetSource = "Фильтровать пакеты по источнику (Все / winget / msstore)"
+        TipWingetMore = "Дополнительные действия Winget"
+        TipWingetCancel = "Отменить активную операцию Winget"
+        CtxWingetUpgradeOne = "Обновить пакет"
+        CtxWingetUninstall = "Удалить..."
+        CtxWingetInfo = "Сведения о пакете..."
+        CtxWingetCopyId = "Копировать ID"
+        CtxWingetCopyName = "Копировать имя"
+        CtxWingetCopyVer = "Копировать версию"
+        CtxWingetCopyCmd = "Копировать команду обновления"
+        CtxWingetSelectUpdatable = "Выбрать только обновляемые"
+        CtxWingetExport = "Экспорт списка..."
+        CtxWingetRestoreHidden = "Восстановить скрытые обновления"
+        BtnDlRefresh = "Обновить"
+        BtnDlOpenFolder = "Открыть папку"
+        BtnDlCleanPart = "Очистить файлы .part"
+        BtnDlClear = "Очистить"
+        BtnLogCopy = "Копировать журнал"
+        BtnLogClear = "Очистить журнал"
+        BtnCardInstall = "Установить"
+        BtnCardOpen = "Папка"
+        BtnCardDelete = "Удалить"
+        DlFilesHdr = "ФАЙЛЫ"
+        DlTotalSizeHdr = "ОБЩИЙ РАЗМЕР"
+        DlFolderHdr = "ЗАГРУЖЕНО"
+        TipDlRefresh = "Обновить список загруженных файлов"
+        TipDlOpenFolder = "Открыть папку загрузок в Проводнике"
+        TipDlCleanPart = "Удалить неполные загрузки .part"
+        TipLogCopy = "Скопировать журнал установщика в буфер обмена"
+        TipLogClear = "Очистить вывод журнала установщика"
+        PhHistorySearch = "Поиск по журналу..."
+        HistFilterAll = "Все"
+        HistFilterDownloaded = "Загружено"
+        HistFilterInstalled = "Установлено"
+        HistFilterFailed = "Ошибка"
+        HistFilterUninstalled = "Удалено"
+        BtnHistoryExport = "Экспорт"
+        BtnHistoryClear = "Очистить"
+        TipHistorySearch = "Фильтровать записи журнала по имени пакета или результату"
+        TipHistoryFilter = "Фильтровать журнал по результату действия"
+        TipHistoryExport = "Экспортировать журнал в CSV или JSON"
+        TipHistoryClear = "Удалить все записи журнала"
+        CtxHistCopyName = "Копировать имя пакета"
+        CtxHistCopyDetails = "Копировать подробности"
+        CtxHistFetchAgain = "Получить снова"
+        CtxHistRemove = "Удалить запись"
+        SetWingetHdr = "ИНСТРУМЕНТЫ WINGET"
+        SetWingetUpdate = "Обновить Winget"
+        SetWingetUpdateSub = "Обновить Winget (App Installer) до последней версии, чтобы избежать ошибок хеша"
+        SetWingetUpdateBtn = "⬆ Обновить"
+        SetWingetVersion = "Установленная версия"
+        SetWingetCheckBtn = "↻ Проверить"
+        SetWingetChecking = "⟳ Проверка..."
+        SetWingetNotFound = "Не найден"
+        SetWingetError = "Ошибка"
+        SetWingetUpdating = "Обновление..."
+        SetWingetStep1Start = "⟳ Шаг 1/4 — запуск..."
+        SetWingetStep1 = "⟳ Шаг 1/4 — попытка обновления из источника winget..."
+        SetWingetStep2 = "⟳ Шаг 2/4 — попытка через источник msstore..."
+        SetWingetStep3 = "⟳ Шаг 3/4 — попытка через ID продукта Store..."
+        SetWingetStep4 = "⟳ Шаг 4/4 — загрузка последней версии с GitHub..."
+        SetWingetStep1Of1 = "⟳ Шаг 1/1 — загрузка последней версии с GitHub..."
+        SetWingetNotInstalledGh = "⟳ Winget не установлен — установка с GitHub..."
+        SetWingetSuccess = "✔ Winget успешно обновлён! Перезапустите приложение."
+        SetWingetSuccessStore = "✔ Winget (msstore) обновлён! Перезапустите приложение."
+        SetWingetSuccessGh = "✔ Winget {0} установлен/обновлён с GitHub! Перезапустите приложение."
+        SetWingetFailBundle = "✘ В последнем выпуске GitHub не найден .msixbundle."
+        SetWingetFailGh = "✘ Не удалось установить с GitHub: {0}"
+        SetWingetFailManual = "✘ Установите/обновите App Installer вручную из Microsoft Store."
+        SetWingetInstalling = "⟳ Загрузка завершена, установка пакета..."
+        SetWingetDownloading = "Загрузка"
+        SetWingetRepair = "Восстановить Winget"
+        SetWingetRepairSub = "Повторно зарегистрировать App Installer и исправить пользовательский PATH, чтобы winget работал в CMD и PowerShell"
+        SetWingetRepairBtn = "⚙ Восстановить"
+        SetWingetRepairing = "⟳ Восстановление winget..."
+        SetWingetRepairDone = "✔ Восстановление Winget завершено — {0}"
+        SetWingetRepairFail = "✘ Не удалось восстановить Winget: {0}"
+        SetWingetRepairStep1 = "⟳ Шаг 1/3 — повторная регистрация App Installer..."
+        SetWingetRepairStep2 = "⟳ Шаг 2/3 — исправление пользовательского PATH..."
+        SetWingetRepairStep3 = "⟳ Шаг 3/3 — проверка winget..."
+        SetWingetAutoRepair = "Автовосстановление Winget"
+        SetWingetAutoRepairSub = "Автоматически повторно регистрировать App Installer и исправлять PATH, если winget сломан или отсутствует"
+        TipAutoRepairWinget = "Автоматически восстанавливать winget при запуске, если winget не найден или не работает"
+        BtnOpenDlFolderShort = "Открыть"
+        BtnOpenSettingsFolder = "Папка параметров"
+        BtnResetSettings = "Сбросить настройки"
+        BtnRestoreHidden = "Восстановить скрытые"
+        BtnRestoreHiddenCount = "Восстановить скрытые ({0})"
+        SettingsSavedMsg = "✓ Параметры сохранены"
+        ResetSettingsTitle = "Сброс параметров"
+        ResetSettingsMsg = "Сбросить все параметры приложения к значениям по умолчанию?"
+        RestoreHiddenDone = "Восстановлено скрытых элементов: {0}."
+        RestoreHiddenNone = "Нет скрытых приложений или обновлений для восстановления."
+        TipSetLang = "Сменить язык интерфейса"
+        TipSetTheme = "Выбрать цветовую тему приложения"
+        TipSetOverlay = "Выбрать ненавязчивую накладку фонового узора"
+        TipSetDlFolder = "Выбрать папку по умолчанию для загружаемых пакетов"
+        TipSetOpenDlFolder = "Открыть текущую папку загрузок в Проводнике"
+        TipSetArch = "Целевая архитектура ЦП по умолчанию для запросов Store"
+        TipSetRing = "Канал выпуска Microsoft Store по умолчанию"
+        TipSetForceReinstall = "Удалить существующее приложение перед переустановкой"
+        TipSetDeleteAfterInstall = "Удалять файлы пакетов после успешной установки"
+        TipOpenSettingsFolder = "Открыть папку с settings.json"
+        TipResetSettings = "Вернуть все настройки к заводским значениям"
+        TipRestoreHidden = "Снова показать все скрытые приложения и обновления Winget"
+        TipUpdateWinget = "Обновить или установить Winget (App Installer)"
+        TipCheckWinget = "Проверить текущую установленную версию Winget"
+        TipRepairWinget = "Повторно зарегистрировать App Installer, исправить пользовательский PATH и проверить работу winget в любом терминале"
+        TipNavFetch = "Получение и загрузка пакетов Microsoft Store (Ctrl+1)"
+        TipNavInstalled = "Управление установленными приложениями и обновлениями Store (Ctrl+2)"
+        TipNavWinget = "Управление пакетами и обновлениями Winget (Ctrl+3)"
+        TipNavDownloads = "Просмотр загруженных файлов пакетов и журнала установки (Ctrl+4)"
+        TipNavHistory = "Просмотр недавней истории загрузок и установок (Ctrl+5)"
+        TipNavSettings = "Настройка оформления, папок и инструментов (Ctrl+6)"
+        SelectVerTitle = "Выбор версии"
+        SelectVerSub = "Выберите версию пакета для {0}:"
+        SelectVerColType = "Тип"
+        SelectVerColArch = "Арх."
+        SelectVerApply = "Выбрать"
+        SelectVerNoAlt = "Других версий этого пакета в текущих результатах не найдено."
+        CopiedToClipboard = "Скопировано: {0}"
+        CopyFailed = "Не удалось скопировать в буфер обмена: {0}"
+        DownloadAllConfirmTitle = "Загрузить все пакеты"
+        DownloadAllConfirmMsg = "В этом списке есть старые версии: {0}. Нажмите $([char]0x00AB)Да$([char]0x00BB), чтобы загрузить $([char]0x00AB)Последняя$([char]0x00BB) + зависимости ({1} элементов), или $([char]0x00AB)Нет$([char]0x00BB), чтобы загрузить ВСЕ {2} элементов."
+        DlCleanPartDone = "Удалено неполных файлов .part: {0}."
+        DlCleanPartNone = "Неполные файлы .part не найдены."
+        DlCardDeleteTitle = "Удалить загруженный файл"
+        DlCardDeleteMsg = "Удалить $([char]0x00AB){0}$([char]0x00BB) безвозвратно?"
+        DlCardDeleted = "Удалено: {0}"
+        TipDlClear = "Удалить все файлы из папок загрузок и очистить список"
+        DlClearTitle = "Очистить загрузки"
+        DlClearMsg = "Безвозвратно удалить {0} файлов из папок загрузок? Действие необратимо."
+        DlCleared = "Удалено файлов из папок загрузок: {0}."
+        DlClearEmpty = "В папках загрузок файлы не найдены."
+        DlClearBusy = "Выполняется загрузка. Подождите."
+        HistoryClearTitle = "Очистить журнал"
+        HistoryClearMsg = "Удалить все записи журнала? Действие необратимо."
+        HistoryCleared = "Журнал очищен."
+        HistoryExportTitle = "Экспорт журнала"
+        HistoryNoData = "Нет записей журнала для экспорта."
+        WingetUpgradeAllTitle = "Обновить все пакеты"
+        WingetUpgradeAllMsg = "Обновить пакетов с доступными обновлениями: {0}?"
+        WingetUninstallTitle = "Удалить пакет Winget"
+        WingetUninstallMsg = "Удалить $([char]0x00AB){0}$([char]0x00BB) ({1})?"
+        WingetUninstalling = "Удаление {0}..."
+        WingetUninstallOk = "Удалено: {0}"
+        WingetUninstallFail = "Не удалось удалить {0}: {1}"
+        WingetInfoTitle = "Сведения о пакете"
+        WingetInfoLoading = "Загрузка сведений о {0}..."
+        WingetExportTitle = "Экспорт пакетов Winget"
+        WingetExportNoData = "Нет пакетов Winget для экспорта."
+        WingetHideDone = "Обновление скрыто для $([char]0x00AB){0}$([char]0x00BB)."
+        WingetUnhideDone = "Видимость обновления восстановлена для $([char]0x00AB){0}$([char]0x00BB)."
+        WingetHashFailHint = "Неверный хеш: повторная попытка без прав администратора не удалась. Обновите Winget через $([char]0x00AB)Параметры$([char]0x00BB) → $([char]0x00AB)Обновить Winget$([char]0x00BB)."
+        StoreOpenFailed = "Не удалось открыть Microsoft Store: {0}"
+        BrowseAddedMsg = "Добавлено файлов: {0} (приложений: {1}, зависимостей: {2})"
+        FetchFoundMsg = "Найдено пакетов: {0} [арх={1}, канал={2}]"
+        FetchNoArchMsg = "Пакеты для архитектуры $([char]0x00AB){0}$([char]0x00BB) не найдены. Попробуйте x64, ARM64 или другую архитектуру."
+        EasterEggTitle = "Сюрприз! Вы нашли пасхалку."
+        EasterEggSub = "Нажмите в любом месте, чтобы закрыть"
+        DlReadyMsg = "Файлов готово: {0}/{1} -> {2}"
+        DlDoneMsg = "Загружено: {0}/{1} -> {2}"
+        DlDoneFailMsg = "Загружено: {0}/{1}, с ошибкой: {2} -> {3}"
+        DlCancelledMsg = "Загрузка отменена (завершено {0}/{1})."
+        OpCancelledMsg = "Операция отменена."
+        ScanCancelledMsg = "Сканирование отменено."
+        UninstallCancelledMsg = "Удаление отменено (удалено {0})."
+        RingChangedHint = "Канал изменён на {0} — нажмите $([char]0x00AB)Повторить сканирование$([char]0x00BB), чтобы обновить версии Store."
+        InstNoUpdatable = "В текущем списке нет обновляемых приложений."
+        InstSelectedUpdatable = "Выбрано обновляемых приложений: {0}."
+        InstNoSelectedPfns = "Не выбрано приложений для копирования PFN."
+        InstCopiedPfns = "PFN скопировано в буфер обмена: {0}."
+        WgSelectedUpdatable = "Выбрано обновляемых пакетов: {0}."
+        WgNoUpdatable = "В текущем списке нет обновляемых пакетов."
+        NoDownloadableSel = "Не выбрано веб-пакетов для загрузки."
+        BtnOpenInstalledApp = "Открыть приложение"
+        TipOpenInstalledApp = "Запустить установленное приложение"
+        CtxLaunchApp = "Открыть установленное приложение"
+        LaunchAppFailed = "Не удалось запустить {0}: {1}"
+        DlCompleteTitle = "Загрузка завершена"
+        DlCompleteDlgMsg = "Успешно загружено пакетов: {0}/{1}."
+        DlReadyDlgMsg = "Все {0}/{1} пакетов уже загружены и готовы."
+        DlCompleteFailTitle = "Загрузка завершена с проблемами"
+        DlCompleteFailDlgMsg = "Загружено: {0}/{1}, с ошибкой: {2}."
+        DlCompleteFolderInfo = "Папка: {0}"
+        BtnInstallNow = "Установить сейчас"
+        PkgTitleLatest = "Приложение"
+        PkgTitleDep = "Зависимости"
+        PkgTitleOld = "Старые версии"
+        SettingsApplied = "Параметры применены."
+        RgEmptyResponse = "rg-adguard вернул пустой ответ. Проверьте ссылку/сеть."
+        RgNoPackages = "rg-adguard не нашёл пакеты для этой ссылки/канала. Попробуйте другой канал или проверьте ссылку."
+        UnitSpeedSuffix = "/с"
+        UnitMinuteShort = "мин"
+        UnitSecondShort = "с"
+        UnitSpeedMB = "МБ/с"
+        NoFailedRetry = "Нет неудачных элементов для повторной попытки."
+        InstallingProgressFmt = "Установка ({0}/{1}): {2} · {3} %"
+        InstallerErrorPrefix = "Ошибка установщика"
+        InstallFailedPrefix = "Установка не удалась"
+        RemovingLegacyFmt = "Удаление старой версии: {0}"
+        StoreServicesStoppedMsg = "Некоторые службы, необходимые Microsoft Store, остановлены:`n`n{0}`n`nЗапустить их автоматически перед продолжением?"
+        RequiresBuildFmt = "Требуется сборка {0} (текущая: {1})"
+        UnknownErrorHex = "Неизвестная ошибка ({0})"
+        WingetBatchCancelledSome = "Отменено. Обновлено пакетов: {0}."
+        WingetBatchCancelled = "Обновление отменено."
+    }
+    UK = @{
+        AppTitle = "Microsoft Store App Manager"
+        NavFetch = "Отримати пакети"
+        NavInstalled = "Встановлено"
+        NavDownloads = "Завантаження"
+        NavSettings = "Параметри"
+        NavHistory = "Історія"
+        NavWinget = "Winget"
+        PageFetch = "Запит пакетів Store"
+        PageFetchSub = "Вставте посилання Microsoft Store, ID продукту або ім$([char]0x2019)я сімейства пакетів"
+        PageInstalled = "Встановлені програми"
+        PageInstSub = "Локально встановлені пакети MSIX / APPX"
+        PageDownloads = "Завантаження"
+        PageDlSub = "Раніше завантажені файли пакетів"
+        PageSettings = "Параметри"
+        PageSetSub = "Налаштування та типові значення програми"
+        PageHistory = "Історія"
+        PageHistSub = "Недавня історія запитів і встановлень"
+        LblUrl = "Посилання Microsoft Store або ID продукту (необов$([char]0x2019)язково)"
+        LblFieldPackage = "Ім$([char]0x2019)я пакета / ID продукту"
+        LblFieldArch = "Архітектура"
+        LblFieldRing = "Канал випуску"
+        BtnFetch = "Отримати"
+        BtnSelectAll = "Вибрати все"
+        BtnDeselectAll = "Зняти вибір"
+        BtnDownloadAll = "Завантажити все"
+        BtnBrowse = "Додати локальний файл"
+        BtnReset = "Скинути"
+        BtnDownload = "Завантажити"
+        BtnInstall = "Встановити"
+        BtnOpenFolder = "Відкрити теку завантажень"
+        StatusReady = "Готово"
+        StatusFetch = "Отримання відомостей про пакет..."
+        StatusNoUrl = "Введіть посилання або ID продукту."
+        BtnLang = "UK"
+        FetchHint = "Вставте назву програми, ID продукту (9N…), PackageFamilyName або посилання apps.microsoft.com"
+        PhSearchCapsule = "Ім$([char]0x2019)я пакета, ID продукту або посилання Store..."
+        LblDepsHdr = "Залежності"
+        PaidWarnTitle = "Платний пакет Microsoft Store ({0})"
+        PaidWarnTitleNoPrice = "Платний пакет Microsoft Store"
+        PaidWarnBody = "Цю програму вказано в Microsoft Store як платну. Без ліцензії, придбаної для вашого облікового запису Microsoft, запуск після встановлення завершиться помилкою 0x803F8001. Якщо існує безкоштовна настільна версія, установіть її на вкладці Winget або на сайті розробника."
+        PaidWarnTrialNote = " (Сторінка безкоштовної пробної версії не дає ліцензії на повний пакет.)"
+        BtnOpenStoreShort = "Відкрити Store"
+        PaidDlgTitle = "Платна програма Microsoft Store"
+        PaidDlgMsgDownload = "$([char]0x00AB){0}$([char]0x00BB), схоже, є платною програмою Microsoft Store{1}. Усе одно завантажити?"
+        PaidDlgMsgInstall = "$([char]0x00AB){0}$([char]0x00BB), схоже, є платною програмою Microsoft Store{1}. Усе одно встановити?"
+        PaidDlgDetails = "Локальне встановлення (sideloading) платного пакета MSIX/APPX не обходить ліцензію Microsoft Store. Якщо програма не належить вашому обліковому запису, Windows заблокує запуск із помилкою 0x803F8001. Перевірте вкладку Winget або офіційний сайт, якщо доступний безкоштовний настільний інсталятор."
+        StatusCheckingPaid = "Перевірка ціни/ліцензії Microsoft Store..."
+        StatusPaidCancelled = "Завантаження скасовано (платна програма Microsoft Store)."
+        LblDepsSummary = "Пакетів: {0} · {1}"
+        LblDepsSummary1 = "Пакетів: {0} · {1}"
+        BtnDepsRemoveAll = "Зняти вибір"
+        BtnDepsSelectAll = "Вибрати все"
+        LblOlderSummary = "Старі версії ({0}) · {1}"
+        BtnOlderShow = "Показати"
+        BtnOlderHide = "Приховати"
+        LblSelectedFmt = "Вибрано: {0}"
+        LblConn = "Підключено"
+        BtnUninstallSelected = "Видалити вибрані"
+        BtnUpdateSelected = "Оновити вибрані"
+        BtnRescan = "Повторити сканування"
+        BtnExportList = "Експорт списку"
+        ExportDialogTitle = "Експорт списку встановлених програм"
+        ExportFilterCsv = "Файли CSV (*.csv)|*.csv"
+        ExportFilterJson = "Файли JSON (*.json)|*.json"
+        ExportSuccess = "Експортовано програм: {0} → {1}"
+        ExportError = "Не вдалося виконати експорт: {0}"
+        ExportNoData = "Немає даних програм для експорту. Спершу запустіть сканування."
+        ChkSelectAllInst = "Вибрати все"
+        ChkShowSystemApps = "Показувати системні програми"
+        LblRing = "Канал:"
+        LblInstall = "Встановлення:"
+        RadAllUsers = "Усі користувачі"
+        RadCurrentUser = "Поточний користувач"
+        ColApplication = "Програма"
+        ColInstalled = "Встановлена версія"
+        ColStore = "Версія Store"
+        ColAvailable = "Доступно"
+        ColSource = "Джерело"
+        ColStatus = "Стан"
+        ColVersion = "Версія"
+        ColSize = "Розмір"
+        ColPackage = "Пакет"
+        CtxCopyName = "Копіювати ім$([char]0x2019)я файлу"
+        CtxCopyVersion = "Копіювати версію"
+        CtxCopyUrl = "Копіювати посилання для завантаження"
+        CtxCopyStoreId = "Копіювати ID Store"
+        CtxSelectVer = "Вибрати версію..."
+        CtxFileInfo = "Відомості про файл..."
+        CtxOpenUrl = "Відкрити посилання в браузері"
+        CtxOpenStore = "Відкрити в Microsoft Store"
+        CtxOpenFolder = "Відкрити теку завантажень"
+        CtxRetryDl = "Повторити завантаження"
+        CtxToggle = "Вибрати / зняти вибір"
+        CtxInstUninstall = "Видалити програму"
+        CtxInstCopyPfn = "Копіювати PackageFamilyName"
+        CtxInstCopyName = "Копіювати ім$([char]0x2019)я"
+        CtxInstCopyVer = "Копіювати встановлену версію"
+        CtxInstOpenStore = "Відкрити в Microsoft Store"
+        CtxInstOpenFolder = "Відкрити теку встановлення"
+        BadgeLatest = "ОСТАННЯ"
+        BadgeDep = "DEP"
+        BadgeOlder = "ЗАСТАРІЛА"
+        BadgeUpToDate = "АКТУАЛЬНА"
+        BadgeUpdateAvailable = "ДОСТУПНЕ ОНОВЛЕННЯ"
+        BadgeAhead = "НОВІША"
+        BadgeChecking = "ПЕРЕВІРКА"
+        BadgeSystem = "СИСТЕМНЕ"
+        BadgeNA = "Н/Д"
+        BadgeUnknown = "НЕВІДОМО"
+        BadgeReady = "ГОТОВО"
+        BadgeQueued = "У ЧЕРЗІ"
+        BadgeExists = "Є"
+        BadgeComplete = "ЗАВЕРШЕНО"
+        BadgeSideload = "SIDELOAD"
+        StatusAppsFound = "Знайдено програм: {0}"
+        StatusUpdatesAvail = "Доступно оновлень: {0}"
+        StatusFetching = "[{0}/{1}] Отримання версій Store..."
+        StatusDoneSummary = "Готово (актуально: {0}, оновлень: {1}, н/д: {2})"
+        StatusCheckComplete = "Перевірку версій Store завершено. Доступно оновлень: {0}."
+        StatusInstFound = "Знайдено встановлених програм: {0} — отримання версій Store..."
+        StatusScanning = "Сканування..."
+        SetGeneral = "ЗАГАЛЬНІ"
+        SetDownloads = "ЗАВАНТАЖЕННЯ"
+        SetInstall = "ВСТАНОВЛЕННЯ"
+        SetAbout = "ПРО ПРОГРАМУ"
+        SetUpdateLabel = "ОНОВЛЕННЯ"
+        SetUpdateCheckBtn = "Перевірити"
+        SetUpdateNowBtn = "Оновити"
+        TipCheckAppUpdate = "Перевірити новішу версію на GitHub"
+        TipUpdateNow = "Завантажити й установити останню версію"
+        UpdateStatusIdle = "Поточна версія: v{0}"
+        UpdateStatusChecking = "Перевірка оновлень..."
+        UpdateStatusLatest = "Актуально — v{0} є останньою версією."
+        UpdateStatusNew = "Доступна нова версія: v{0}"
+        UpdateStatusFailed = "Не вдалося перевірити оновлення: {0}"
+        UpdateStatusNoRelease = "На GitHub поки немає опублікованих випусків."
+        UpdateDownloading = "Завантаження v{0}..."
+        UpdateStatusReady = "v{0} завантажено — перезапустіть програму, щоб застосувати."
+        UpdateReadyTitle = "Оновлення готове"
+        UpdateReadyMsg = "Версію {0} завантажено. Перезапустити програму зараз, щоб застосувати її?"
+        UpdateAutoPromptMsg = "Доступна версія {0}. Завантажити й установити зараз?"
+        UpdateStatusDisabled = "Перевірку оновлень вимкнено в параметрах."
+        SetUpdateChecksLabel = "Перевірка оновлень"
+        SetUpdateChecksSub = "Шукати нову версію на GitHub під час запуску й запитувати перед завантаженням"
+        SetLangLabel = "Мова"
+        SetLangSub = "Мова інтерфейсу"
+        SetThemeLabel = "Тема"
+        SetThemeSub = "Вибір із 15 різних тем"
+        SetFontLabel = "Сімейство шрифтів"
+        SetFontSub = "Виберіть шрифт інтерфейсу"
+        SetFontSizeLabel = "Розмір шрифту"
+        SetFontSizeSub = "Налаштувати загальний масштаб тексту"
+        SetTextToneLabel = "Відтінок тексту"
+        SetTextToneSub = "Точне налаштування контрасту й теплоти тексту"
+        FontSizeSmall = "Малий"
+        FontSizeNormal = "Звичайний"
+        FontSizeLarge = "Великий"
+        FontSizeXLarge = "Дуже великий"
+        TextToneDefault = "За замовчуванням теми"
+        TextToneHighContrast = "Високий контраст"
+        TextToneSoftWarm = "М$([char]0x2019)який / теплий"
+        TextToneCoolCrisp = "Холодний / чіткий"
+        TextToneAccent = "З відтінком акценту"
+        SetWaveLabel = "Фонове накладання"
+        SetWaveSub = "Виберіть ненав$([char]0x2019)язливий візуальний фоновий ефект"
+        SetAnimLabel = "Анімація завантаження"
+        SetAnimSub = "Стиль індикатора під час сканування $([char]0x00AB)Встановлено$([char]0x00BB) / Winget"
+        AnimSpinner = "Спінер (обертання)"
+        AnimDots = "Точки (стрибають)"
+        AnimProgress = "Смуга прогресу"
+        AnimNone = "Немає (лише текст)"
+        SetViewLabel = "Типовий вигляд програм"
+        SetViewSub = "Список або сітка (картки) для вкладок $([char]0x00AB)Встановлено$([char]0x00BB) і Winget"
+        ViewList = "Список"
+        ViewGrid = "Сітка (картки)"
+        OverlayNone = "Немає"
+        OverlayWave = "Хвиля"
+        OverlayGrid = "Сітка"
+        SetDlFolderLabel = "Типова тека завантажень"
+        SetArchLabel = "Архітектура"
+        SetArchSub = "Типова архітектура пакета"
+        SetRingLabel = "Типовий канал"
+        SetRingSub = "Канал випуску Store"
+        SetForceReinstallLabel = "Примусове перевстановлення"
+        SetForceReinstallSub = "Видалити наявну версію перед встановленням (завжди перевстановлювати)"
+        SetDeleteAfterInstallLabel = "Видаляти після встановлення"
+        SetDeleteAfterInstallSub = "Видаляти завантажений файл пакета після успішного встановлення"
+        SetAutoInstallLabel = "Автовстановлення після завантаження"
+        SetAutoInstallSub = "Автоматично починати встановлення після завершення завантаження"
+        SetShowInstallPopupLabel = "Показувати результат встановлення"
+        SetShowInstallPopupSub = "Показувати вікно $([char]0x00AB)OK / Відкрити програму$([char]0x00BB) після встановлення"
+        SetApplyBtn = "Застосувати параметри"
+        SetRuntimeLabel = "СЕРЕДОВИЩЕ"
+        SetTargetOSLabel = "ЦІЛЬОВА СИСТЕМА"
+        DlgOK = "OK"
+        DlgCancel = "Скасувати"
+        DlgYes = "Так"
+        DlgNo = "Ні"
+        BtnChangeDlFolder = "Змінити"
+        DlOverallProgress = "ЗАГАЛЬНИЙ ПРОГРЕС"
+        DlSpeed = "ШВИДКІСТЬ"
+        DlETA = "ЗАЛИШИЛОСЯ ЧАСУ"
+        DlQueued = "У ЧЕРЗІ"
+        DlInstallerLog = "ЖУРНАЛ ІНСТАЛЯТОРА"
+        DlNoActivity = "Поки немає активності."
+        ColTime = "Час"
+        ColResult = "Результат"
+        BtnCancel = "✕ Скасувати"
+        BtnCancelDownload = "Скасувати завантаження"
+        BtnCancelling = "Скасування..."
+        PhUrl = "Вставте посилання Store, ID продукту або PackageFamilyName"
+        PhInstSearch = "Фільтр встановлених програм..."
+        HistoryEmpty = "Історія порожня. Встановлені або завантажені пакети з$([char]0x2019)являться тут."
+        DlEmpty = "Завантажених пакетів не знайдено. Отримайте й завантажте пакети на вкладці $([char]0x00AB)Отримати пакети$([char]0x00BB)."
+        StatusUpdateQueue = "Оновлення {0}/{1}: отримання {2}..."
+        StatusUpdateQueueDone = "Чергу оновлень завершено: успішно {0}/{1}"
+        StatusUpdateQueueFinished = "Чергу оновлень завершено."
+        StatusUpdateQueueProcessed = "Успішних оновлень: {0} з {1}"
+        UpdateQueueTitle = "Оновлення завершено"
+        UpdateQueueConfirmMsg = "Поставити {0} програм у чергу на оновлення через вкладку $([char]0x00AB)Отримати$([char]0x00BB)?"
+        UpdateQueueConfirmSub = "Кожну програму буде по черзі отримано, завантажено й встановлено."
+        UpdateQueueDetail = "- {0} ({1} -> {2})"
+        UpdateQueueTitle2 = "Оновити вибрані"
+        NoSelectionTitle = "Нічого не вибрано"
+        NoSelectionMsg = "Програми не вибрано. Спершу встановіть прапорці біля програм із позначкою $([char]0x00AB){0}$([char]0x00BB)."
+        NoSelectionUninstall = "Програми не вибрано. Спершу встановіть прапорці біля програм, які потрібно видалити."
+        AdminTitle = "Рекомендуються права адміністратора"
+        AdminMsgUpdate = "Видалення для ВСІХ користувачів потребує прав адміністратора.`n`nБез прав адміністратора буде видалено лише встановлення поточного користувача."
+        AdminContinue = "Усе одно продовжити?"
+        AdminMsgInstall = "Встановлення працює краще з правами адміністратора.`n`nБез прав адміністратора працюватиме лише встановлення для $([char]0x00AB)поточного користувача$([char]0x00BB)."
+        UninstallTitle = "Видалити програму"
+        UninstallMsg = "$([char]0x00AB){0}$([char]0x00BB) буде повністю видалено з комп$([char]0x2019)ютера."
+        UninstallPFN = "PackageFamilyName: {0}"
+        UninstallSelectedTitle = "Видалити вибрані"
+        UninstallSelectedMsg = "Видалити програм: {0}? Цю дію неможливо скасувати."
+        UninstallResultTitle = "Результат видалення"
+        UninstallResultMsg = "Видалення завершено."
+        UninstallSuccess = "Успішно: {0}"
+        UninstallFailed = "Не вдалося: {0}"
+        InstallResultTitle = "Результат встановлення"
+        InstallResultSuccess = "Успішно встановлено пакетів: {0}."
+        InstallResultIssues = "Встановлення завершено з проблемами."
+        InstallResultDetails = "Успішно: {0}`nНе вдалося: {1}`n`nПодробиці в списку."
+        MissingDepsTitle = "Відсутні залежності"
+        MissingDepsMsg = "Пакету $([char]0x00AB){0}$([char]0x00BB) потрібні відсутні залежності. Усе одно встановити?"
+        NoPackagesTitle = "Немає пакетів"
+        NoPackagesMsg = "Пакетів для встановлення не знайдено."
+        NoPackagesDetails = "Пошук .appx / .msix / .appxbundle / .msixbundle / .exe / .msi у:`n{0}"
+        FileInfoTitle = "Відомості про файл"
+        FileInfoMsg = "Відомості про пакет:"
+        SelectVerMsg = "Виберіть іншу версію цього пакета з отриманих результатів."
+        DlFolderNotFound = "Теку завантажень не знайдено: {0}"
+        BtnRetryFailed = "Повторити невдалі"
+        RetryAttempt = "Спроба {0}/{1}"
+        RetryWait = "Очікування {0} с..."
+        TipFetch = "Отримати список пакетів із Microsoft Store (Enter)"
+        TipSelectAll = "Позначити всі пакети у списку"
+        TipDeselectAll = "Зняти позначки з усіх пакетів"
+        TipDownloadAll = "Вибрати все й почати завантаження"
+        TipBrowse = "Вибрати локальні файли пакетів .appx/.msix"
+        TipReset = "Очистити всі результати й скасувати поточні операції"
+        TipDownload = "Завантажити позначені пакети в теку завантажень"
+        TipInstall = "Встановити завантажені пакети на цей комп$([char]0x2019)ютер"
+        TipOpenFolder = "Відкрити теку завантажень у Проводнику"
+        TipCancel = "Скасувати поточну операцію отримання, завантаження або встановлення"
+        TipRescan = "Повторно сканувати встановлені програми й оновити версії Store"
+        TipUpdateSelected = "Оновити позначені програми з новішою версією Store"
+        TipUninstallSelected = "Видалити позначені програми з цього комп$([char]0x2019)ютера"
+        TipViewGrid = "Перемкнути на вигляд сітки (картки)"
+        TipViewList = "Перемкнути на вигляд списку"
+        TipExportList = "Експортувати список встановлених програм у CSV або JSON"
+        TipSelectAllInst = "Позначити або зняти позначки з усіх встановлених програм"
+        TipShowSystem = "Включити системні компоненти Windows до списку"
+        TipTheme = "Перемкнути на наступну тему"
+        TipThemeNext = "Перемкнути на тему {0}"
+        TipMinimize = "Згорнути"
+        TipMaximize = "Розгорнути"
+        TipRestore = "Відновити"
+        TipClose = "Закрити"
+        TipRetryFailed = "Повторити завантаження невдалих пакетів"
+        TipLang = "Змінити мову (натисніть для перебору)"
+        TipCmbPackage = "Введіть або виберіть PackageFamilyName, ID продукту чи посилання Store"
+        TipCmbArch = "Виберіть архітектуру процесора для отримуваного пакета"
+        TipCmbRing = "Виберіть канал випуску Store (Retail = стабільний)"
+        TipTxtUrl = "Вставте тут посилання Microsoft Store або ID продукту"
+        TipInstalledSearch = "Введіть, щоб відфільтрувати встановлені програми за назвою"
+        WingetSearchPh = "Пошук встановлених пакетів..."
+        WingetRefresh = "⟳ Оновити"
+        WingetShowUpdates = "Лише оновлення"
+        WingetAllUsers = "Область: усі користувачі"
+        WingetSelectAll = "Вибрати все"
+        WingetDeselectAll = "Зняти вибір"
+        WingetUpdateSel = "⬆ Оновити вибрані"
+        WingetUpgradeAll = "Оновити все"
+        WingetChecking = "Перевірка winget..."
+        WingetReady = "Готово — натисніть $([char]0x00AB)Оновити$([char]0x00BB), щоб завантажити пакети"
+        WingetNotFound = "winget не знайдено. Установіть App Installer зі Store."
+        WingetNotAvail = "winget недоступний."
+        WingetRunning = "Виконується winget list..."
+        WingetLoadingSub = "Аналіз встановлених пакетів — це може зайняти кілька секунд"
+        WingetError = "Помилка: не вдалося отримати вивід winget."
+        WingetLoaded = "Завантажено пакетів: {0}"
+        WingetLoadedUpd = "Завантажено пакетів: {0} — доступно оновлень: {1}"
+        WingetNoPackages = "Пакети не завантажено — спершу натисніть $([char]0x00AB)Оновити$([char]0x00BB)"
+        WingetUpdating = "[{0}/{1}] Оновлення..."
+        WingetInstalling = "Встановлення..."
+        WingetDownloading = "Завантаження..."
+        WingetVerifying = "Перевірка..."
+        WingetDone = "Готово: успішно {0}"
+        WingetDoneFail = "Готово: успішно {0}, з помилкою {1}"
+        WingetCount = "Пакетів: {0} / {1} (вибрано: {2})"
+        WingetCountUpd = "Пакетів: {0} / {1} (вибрано: {2}) — оновлень: {3}"
+        WingetTipRefresh = "Повторно завантажити встановлені пакети з winget"
+        WingetTipShowUpd = "Показувати лише пакети з доступними оновленнями"
+        WingetTipAllUsers = "Застосовувати операції до всіх користувачів (потрібен адмін)"
+        WingetTipSelectAll = "Вибрати всі видимі пакети"
+        WingetTipDeselectAll = "Зняти вибір з усіх пакетів"
+        WingetTipUpdateSel = "Оновити вибрані пакети"
+        WingetTipUpgradeAll = "Оновити всі пакети з доступними оновленнями"
+        PageWingetSub = "Керування встановленими пакетами Winget і оновленнями"
+        WingetBadgeUpdate = "↑ Доступне оновлення"
+        WingetBadgeDone = "Оновлено ✓"
+        WingetBadgeUpToDate = "✓ Актуально"
+        WingetHideUpdate = "Приховати оновлення"
+        WingetShowUpdate = "Знову показати оновлення"
+        WingetBadgeHidden = "— Приховано"
+        InstHideApp = "Приховати програму"
+        BadgeDownloaded = "ЗАВАНТАЖЕНО"
+        BadgeFailed = "ПОМИЛКА"
+        BadgeInstalled = "ВСТАНОВЛЕНО"
+        BadgeMainApp = "ОСНОВНА ПРОГРАМА"
+        BadgeDependency = "ЗАЛЕЖНІСТЬ"
+        BadgeUninstalled = "ВИДАЛЕНО"
+        PhFetchFilter = "Фільтр результатів..."
+        ChkHideOlder = "Приховати старі"
+        FetchEmpty = "Пакети не завантажено. Виберіть програму або вставте посилання Microsoft Store вище й натисніть $([char]0x00AB)Отримати$([char]0x00BB)."
+        TipFetchFilter = "Фільтрувати отримані пакети за ім$([char]0x2019)ям, версією або станом"
+        TipHideOlder = "Приховати зі списку старі/застарілі версії"
+        ChkUpdatesOnly = "Лише оновлення"
+        TipUpdatesOnly = "Показувати лише програми з доступним оновленням Store"
+        TipClearSearch = "Очистити пошук"
+        TipInstMore = "Більше дій"
+        TipInstCancel = "Скасувати активну операцію сканування, оновлення або видалення"
+        TipInstRing = "Виберіть канал випуску для пошуку оновлень"
+        InstalledEmpty = "Немає встановлених програм, що відповідають поточному фільтру."
+        CtxInstUpdateOne = "Оновити цю програму"
+        CtxInstCopyStoreVer = "Копіювати версію Store"
+        CtxInstToggleCheck = "Вибрати / зняти вибір"
+        CtxInstExportList = "Експорт списку..."
+        CtxInstSelectUpdatable = "Вибрати лише ті, що оновлюються"
+        CtxInstRestoreHidden = "Відновити приховані програми"
+        CtxInstCopyPfns = "Копіювати вибрані PFN"
+        WingetAllSources = "Усі"
+        WingetEmpty = "Немає пакетів Winget, що відповідають поточному фільтру."
+        WingetMissingAction = "Перейдіть до $([char]0x00AB)Параметри$([char]0x00BB) → $([char]0x00AB)Оновити Winget$([char]0x00BB)"
+        WingetUacPrompt = "Для ліцензування winget потрібне підтвердження адміністратора (UAC).`n`nПідтвердьте вікно безпеки Windows, що з$([char]0x2019)явиться."
+        TipWingetSource = "Фільтрувати пакети за джерелом (Усі / winget / msstore)"
+        TipWingetMore = "Більше дій Winget"
+        TipWingetCancel = "Скасувати активну операцію Winget"
+        CtxWingetUpgradeOne = "Оновити пакет"
+        CtxWingetUninstall = "Видалити..."
+        CtxWingetInfo = "Відомості про пакет..."
+        CtxWingetCopyId = "Копіювати ID"
+        CtxWingetCopyName = "Копіювати ім$([char]0x2019)я"
+        CtxWingetCopyVer = "Копіювати версію"
+        CtxWingetCopyCmd = "Копіювати команду оновлення"
+        CtxWingetSelectUpdatable = "Вибрати лише ті, що оновлюються"
+        CtxWingetExport = "Експорт списку..."
+        CtxWingetRestoreHidden = "Відновити приховані оновлення"
+        BtnDlRefresh = "Оновити"
+        BtnDlOpenFolder = "Відкрити теку"
+        BtnDlCleanPart = "Очистити файли .part"
+        BtnDlClear = "Очистити"
+        BtnLogCopy = "Копіювати журнал"
+        BtnLogClear = "Очистити журнал"
+        BtnCardInstall = "Встановити"
+        BtnCardOpen = "Тека"
+        BtnCardDelete = "Видалити"
+        DlFilesHdr = "ФАЙЛИ"
+        DlTotalSizeHdr = "ЗАГАЛЬНИЙ РОЗМІР"
+        DlFolderHdr = "ЗАВАНТАЖЕНО"
+        TipDlRefresh = "Оновити список завантажених файлів"
+        TipDlOpenFolder = "Відкрити теку завантажень у Проводнику"
+        TipDlCleanPart = "Видалити неповні завантаження .part"
+        TipLogCopy = "Скопіювати журнал інсталятора в буфер обміну"
+        TipLogClear = "Очистити вивід журналу інсталятора"
+        PhHistorySearch = "Пошук в історії..."
+        HistFilterAll = "Усі"
+        HistFilterDownloaded = "Завантажено"
+        HistFilterInstalled = "Встановлено"
+        HistFilterFailed = "Помилка"
+        HistFilterUninstalled = "Видалено"
+        BtnHistoryExport = "Експорт"
+        BtnHistoryClear = "Очистити"
+        TipHistorySearch = "Фільтрувати записи історії за ім$([char]0x2019)ям пакета або результатом"
+        TipHistoryFilter = "Фільтрувати історію за результатом дії"
+        TipHistoryExport = "Експортувати історію в CSV або JSON"
+        TipHistoryClear = "Видалити всі записи історії"
+        CtxHistCopyName = "Копіювати ім$([char]0x2019)я пакета"
+        CtxHistCopyDetails = "Копіювати подробиці"
+        CtxHistFetchAgain = "Отримати знову"
+        CtxHistRemove = "Видалити запис"
+        SetWingetHdr = "ІНСТРУМЕНТИ WINGET"
+        SetWingetUpdate = "Оновити Winget"
+        SetWingetUpdateSub = "Оновити Winget (App Installer) до останньої версії, щоб уникнути помилок хешу"
+        SetWingetUpdateBtn = "⬆ Оновити"
+        SetWingetVersion = "Встановлена версія"
+        SetWingetCheckBtn = "↻ Перевірити"
+        SetWingetChecking = "⟳ Перевірка..."
+        SetWingetNotFound = "Не знайдено"
+        SetWingetError = "Помилка"
+        SetWingetUpdating = "Оновлення..."
+        SetWingetStep1Start = "⟳ Крок 1/4 — запуск..."
+        SetWingetStep1 = "⟳ Крок 1/4 — спроба оновлення з джерела winget..."
+        SetWingetStep2 = "⟳ Крок 2/4 — спроба через джерело msstore..."
+        SetWingetStep3 = "⟳ Крок 3/4 — спроба через ID продукту Store..."
+        SetWingetStep4 = "⟳ Крок 4/4 — завантаження останньої версії з GitHub..."
+        SetWingetStep1Of1 = "⟳ Крок 1/1 — завантаження останньої версії з GitHub..."
+        SetWingetNotInstalledGh = "⟳ Winget не встановлено — встановлення з GitHub..."
+        SetWingetSuccess = "✔ Winget успішно оновлено! Перезапустіть програму."
+        SetWingetSuccessStore = "✔ Winget (msstore) оновлено! Перезапустіть програму."
+        SetWingetSuccessGh = "✔ Winget {0} встановлено/оновлено з GitHub! Перезапустіть програму."
+        SetWingetFailBundle = "✘ В останньому випуску GitHub не знайдено .msixbundle."
+        SetWingetFailGh = "✘ Не вдалося встановити з GitHub: {0}"
+        SetWingetFailManual = "✘ Установіть/оновіть App Installer вручну з Microsoft Store."
+        SetWingetInstalling = "⟳ Завантаження завершено, встановлення пакета..."
+        SetWingetDownloading = "Завантаження"
+        SetWingetRepair = "Відновити Winget"
+        SetWingetRepairSub = "Повторно зареєструвати App Installer і виправити користувацький PATH, щоб winget працював у CMD і PowerShell"
+        SetWingetRepairBtn = "⚙ Відновити"
+        SetWingetRepairing = "⟳ Відновлення winget..."
+        SetWingetRepairDone = "✔ Відновлення Winget завершено — {0}"
+        SetWingetRepairFail = "✘ Не вдалося відновити Winget: {0}"
+        SetWingetRepairStep1 = "⟳ Крок 1/3 — повторна реєстрація App Installer..."
+        SetWingetRepairStep2 = "⟳ Крок 2/3 — виправлення користувацького PATH..."
+        SetWingetRepairStep3 = "⟳ Крок 3/3 — перевірка winget..."
+        SetWingetAutoRepair = "Автовідновлення Winget"
+        SetWingetAutoRepairSub = "Автоматично повторно реєструвати App Installer і виправляти PATH, якщо winget зламано або відсутній"
+        TipAutoRepairWinget = "Автоматично відновлювати winget під час запуску, якщо winget не знайдено або він не працює"
+        BtnOpenDlFolderShort = "Відкрити"
+        BtnOpenSettingsFolder = "Тека параметрів"
+        BtnResetSettings = "Скинути налаштування"
+        BtnRestoreHidden = "Відновити приховані"
+        BtnRestoreHiddenCount = "Відновити приховані ({0})"
+        SettingsSavedMsg = "✓ Параметри збережено"
+        ResetSettingsTitle = "Скидання параметрів"
+        ResetSettingsMsg = "Скинути всі параметри програми до типових значень?"
+        RestoreHiddenDone = "Відновлено прихованих елементів: {0}."
+        RestoreHiddenNone = "Немає прихованих програм або оновлень для відновлення."
+        TipSetLang = "Змінити мову інтерфейсу"
+        TipSetTheme = "Вибрати кольорову тему програми"
+        TipSetOverlay = "Вибрати ненав$([char]0x2019)язливе накладання фонового візерунка"
+        TipSetDlFolder = "Вибрати типову теку для завантажуваних пакетів"
+        TipSetOpenDlFolder = "Відкрити поточну теку завантажень у Проводнику"
+        TipSetArch = "Типова цільова архітектура ЦП для запитів Store"
+        TipSetRing = "Типовий канал випуску Microsoft Store"
+        TipSetForceReinstall = "Видалити наявну програму перед перевстановленням"
+        TipSetDeleteAfterInstall = "Видаляти файли пакетів після успішного встановлення"
+        TipOpenSettingsFolder = "Відкрити теку з settings.json"
+        TipResetSettings = "Повернути всі налаштування до заводських значень"
+        TipRestoreHidden = "Знову показати всі приховані програми й оновлення Winget"
+        TipUpdateWinget = "Оновити або встановити Winget (App Installer)"
+        TipCheckWinget = "Перевірити поточну встановлену версію Winget"
+        TipRepairWinget = "Повторно зареєструвати App Installer, виправити користувацький PATH і перевірити роботу winget у будь-якому терміналі"
+        TipNavFetch = "Отримання й завантаження пакетів Microsoft Store (Ctrl+1)"
+        TipNavInstalled = "Керування встановленими програмами й оновленнями Store (Ctrl+2)"
+        TipNavWinget = "Керування пакетами й оновленнями Winget (Ctrl+3)"
+        TipNavDownloads = "Перегляд завантажених файлів пакетів і журналу встановлення (Ctrl+4)"
+        TipNavHistory = "Перегляд недавньої історії завантажень і встановлень (Ctrl+5)"
+        TipNavSettings = "Налаштування оформлення, тек і інструментів (Ctrl+6)"
+        SelectVerTitle = "Вибір версії"
+        SelectVerSub = "Виберіть версію пакета для {0}:"
+        SelectVerColType = "Тип"
+        SelectVerColArch = "Арх."
+        SelectVerApply = "Вибрати"
+        SelectVerNoAlt = "Інших версій цього пакета в поточних результатах не знайдено."
+        CopiedToClipboard = "Скопійовано: {0}"
+        CopyFailed = "Не вдалося скопіювати в буфер обміну: {0}"
+        DownloadAllConfirmTitle = "Завантажити всі пакети"
+        DownloadAllConfirmMsg = "Цей список містить старі версії: {0}. Натисніть $([char]0x00AB)Так$([char]0x00BB), щоб завантажити $([char]0x00AB)Остання$([char]0x00BB) + залежності ({1} елементів), або $([char]0x00AB)Ні$([char]0x00BB), щоб завантажити ВСІ {2} елементів."
+        DlCleanPartDone = "Видалено неповних файлів .part: {0}."
+        DlCleanPartNone = "Неповних файлів .part не знайдено."
+        DlCardDeleteTitle = "Видалити завантажений файл"
+        DlCardDeleteMsg = "Видалити $([char]0x00AB){0}$([char]0x00BB) безповоротно?"
+        DlCardDeleted = "Видалено: {0}"
+        TipDlClear = "Видалити всі файли з тек завантажень і очистити список"
+        DlClearTitle = "Очистити завантаження"
+        DlClearMsg = "Безповоротно видалити {0} файлів із тек завантажень? Дію не можна скасувати."
+        DlCleared = "Видалено файлів із тек завантажень: {0}."
+        DlClearEmpty = "У теках завантажень файлів не знайдено."
+        DlClearBusy = "Виконується завантаження. Зачекайте."
+        HistoryClearTitle = "Очистити історію"
+        HistoryClearMsg = "Видалити всі записи історії? Дію не можна скасувати."
+        HistoryCleared = "Історію очищено."
+        HistoryExportTitle = "Експорт історії"
+        HistoryNoData = "Немає записів історії для експорту."
+        WingetUpgradeAllTitle = "Оновити всі пакети"
+        WingetUpgradeAllMsg = "Оновити пакетів із доступними оновленнями: {0}?"
+        WingetUninstallTitle = "Видалити пакет Winget"
+        WingetUninstallMsg = "Видалити $([char]0x00AB){0}$([char]0x00BB) ({1})?"
+        WingetUninstalling = "Видалення {0}..."
+        WingetUninstallOk = "Видалено: {0}"
+        WingetUninstallFail = "Не вдалося видалити {0}: {1}"
+        WingetInfoTitle = "Відомості про пакет"
+        WingetInfoLoading = "Завантаження відомостей про {0}..."
+        WingetExportTitle = "Експорт пакетів Winget"
+        WingetExportNoData = "Немає пакетів Winget для експорту."
+        WingetHideDone = "Оновлення приховано для $([char]0x00AB){0}$([char]0x00BB)."
+        WingetUnhideDone = "Видимість оновлення відновлено для $([char]0x00AB){0}$([char]0x00BB)."
+        WingetHashFailHint = "Неправильний хеш: повторна спроба без прав адміністратора не вдалася. Оновіть Winget через $([char]0x00AB)Параметри$([char]0x00BB) → $([char]0x00AB)Оновити Winget$([char]0x00BB)."
+        StoreOpenFailed = "Не вдалося відкрити Microsoft Store: {0}"
+        BrowseAddedMsg = "Додано файлів: {0} (програм: {1}, залежностей: {2})"
+        FetchFoundMsg = "Знайдено пакетів: {0} [арх={1}, канал={2}]"
+        FetchNoArchMsg = "Пакетів для архітектури $([char]0x00AB){0}$([char]0x00BB) не знайдено. Спробуйте x64, ARM64 або іншу архітектуру."
+        EasterEggTitle = "Сюрприз! Ви знайшли великоднє яйце."
+        EasterEggSub = "Натисніть будь-де, щоб закрити"
+        DlReadyMsg = "Файлів готово: {0}/{1} -> {2}"
+        DlDoneMsg = "Завантажено: {0}/{1} -> {2}"
+        DlDoneFailMsg = "Завантажено: {0}/{1}, з помилкою: {2} -> {3}"
+        DlCancelledMsg = "Завантаження скасовано (завершено {0}/{1})."
+        OpCancelledMsg = "Операцію скасовано."
+        ScanCancelledMsg = "Сканування скасовано."
+        UninstallCancelledMsg = "Видалення скасовано (видалено {0})."
+        RingChangedHint = "Канал змінено на {0} — натисніть $([char]0x00AB)Повторити сканування$([char]0x00BB), щоб оновити версії Store."
+        InstNoUpdatable = "У поточному списку немає програм, які можна оновити."
+        InstSelectedUpdatable = "Вибрано програм для оновлення: {0}."
+        InstNoSelectedPfns = "Не вибрано програм для копіювання PFN."
+        InstCopiedPfns = "PFN скопійовано в буфер обміну: {0}."
+        WgSelectedUpdatable = "Вибрано пакетів для оновлення: {0}."
+        WgNoUpdatable = "У поточному списку немає пакетів, які можна оновити."
+        NoDownloadableSel = "Не вибрано веб-пакетів для завантаження."
+        BtnOpenInstalledApp = "Відкрити програму"
+        TipOpenInstalledApp = "Запустити встановлену програму"
+        CtxLaunchApp = "Відкрити встановлену програму"
+        LaunchAppFailed = "Не вдалося запустити {0}: {1}"
+        DlCompleteTitle = "Завантаження завершено"
+        DlCompleteDlgMsg = "Успішно завантажено пакетів: {0}/{1}."
+        DlReadyDlgMsg = "Усі {0}/{1} пакетів уже завантажено й готово."
+        DlCompleteFailTitle = "Завантаження завершено з проблемами"
+        DlCompleteFailDlgMsg = "Завантажено: {0}/{1}, з помилкою: {2}."
+        DlCompleteFolderInfo = "Тека: {0}"
+        BtnInstallNow = "Встановити зараз"
+        PkgTitleLatest = "Програма"
+        PkgTitleDep = "Залежності"
+        PkgTitleOld = "Старі версії"
+        SettingsApplied = "Параметри застосовано."
+        RgEmptyResponse = "rg-adguard повернув порожню відповідь. Перевірте посилання/мережу."
+        RgNoPackages = "rg-adguard не знайшов пакетів для цього посилання/каналу. Спробуйте інший канал або перевірте посилання."
+        UnitSpeedSuffix = "/с"
+        UnitMinuteShort = "хв"
+        UnitSecondShort = "с"
+        UnitSpeedMB = "МБ/с"
+        NoFailedRetry = "Немає невдалих елементів для повторної спроби."
+        InstallingProgressFmt = "Встановлення ({0}/{1}): {2} · {3} %"
+        InstallerErrorPrefix = "Помилка інсталятора"
+        InstallFailedPrefix = "Встановлення не вдалося"
+        RemovingLegacyFmt = "Видалення старої версії: {0}"
+        StoreServicesStoppedMsg = "Деякі служби, потрібні Microsoft Store, зупинено:`n`n{0}`n`nЗапустити їх автоматично перед продовженням?"
+        RequiresBuildFmt = "Потрібна збірка {0} (поточна: {1})"
+        UnknownErrorHex = "Невідома помилка ({0})"
+        WingetBatchCancelledSome = "Скасовано. Оновлено пакетів: {0}."
+        WingetBatchCancelled = "Оновлення скасовано."
     }
 }
-function T($key) { $script:Strings[$script:Lang][$key] }
+function T($key) {
+    $v = $script:Strings[$script:Lang][$key]
+    if ($null -eq $v) { $v = $script:Strings['EN'][$key] }
+    if ($null -eq $v) { $v = $key }
+    return $v
+}
 
 # ── Veri Modeli / Data Model: PackageItem ────────────────────────────
 Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, System.Xaml -TypeDefinition @"
@@ -2241,10 +6537,16 @@ public class PackageItem : INotifyPropertyChanged {
     private ImageSource _icon;
     public ImageSource Icon {
         get { return _icon; }
-        set { _icon = value; OnChanged("Icon"); OnChanged("IconVisibility"); OnChanged("InitialVisibility"); }
+        set { _icon = value; OnChanged("Icon"); OnChanged("IconVisibility"); OnChanged("InitialVisibility"); OnChanged("IconLoadingVisibility"); }
     }
     public string IconVisibility { get { return _icon != null ? "Visible" : "Collapsed"; } }
-    public string InitialVisibility { get { return _icon == null ? "Visible" : "Collapsed"; } }
+    private bool _iconLoading;
+    public bool IconLoading {
+        get { return _iconLoading; }
+        set { _iconLoading = value; OnChanged("IconLoading"); OnChanged("IconLoadingVisibility"); OnChanged("InitialVisibility"); }
+    }
+    public string IconLoadingVisibility { get { return (_iconLoading && _icon == null) ? "Visible" : "Collapsed"; } }
+    public string InitialVisibility { get { return (_icon == null && !_iconLoading) ? "Visible" : "Collapsed"; } }
     private Brush _iconBg;
     public Brush IconBg { get { return _iconBg; } set { _iconBg = value; OnChanged("IconBg"); } }
     public string IconHint { get; set; }
@@ -2255,6 +6557,7 @@ public class PackageItem : INotifyPropertyChanged {
     public static string TitleOld = "Older versions";
     public string GroupTitle { get { return _category == "dep" ? TitleDep : (_category == "old" ? TitleOld : TitleLatest); } }
     public int GroupOrder { get { return _category == "dep" ? 1 : (_category == "old" ? 2 : 0); } }
+    public int SortOrder { get; set; }
 
     private string _displayName;
     public string DisplayName {
@@ -2437,7 +6740,13 @@ using System.Windows.Media;
 
 public class WingetItem : INotifyPropertyChanged {
     private ImageSource _icon;
-    public ImageSource Icon { get { return _icon; } set { _icon = value; OnChanged("Icon"); } }
+    public ImageSource Icon { get { return _icon; } set { _icon = value; OnChanged("Icon"); OnChanged("IconLoadingVisibility"); } }
+    private bool _iconLoading;
+    public bool IconLoading {
+        get { return _iconLoading; }
+        set { _iconLoading = value; OnChanged("IconLoading"); OnChanged("IconLoadingVisibility"); }
+    }
+    public string IconLoadingVisibility { get { return (_iconLoading && _icon == null) ? "Visible" : "Collapsed"; } }
     public string Initial { get { string s = Name; if (!string.IsNullOrEmpty(s)) { foreach (char c in s) { if (char.IsLetterOrDigit(c)) return char.ToUpperInvariant(c).ToString(); } } return "?"; } }
 
     public event PropertyChangedEventHandler PropertyChanged;
@@ -2475,10 +6784,23 @@ public class WingetItem : INotifyPropertyChanged {
     public string RowStatus { get { return _rowStatus; } set { _rowStatus = value; OnChanged("RowStatus"); OnChanged("RowStatusVisibility"); } }
 
     private string _rowStatusBg = "#27272A";
-    public string RowStatusBg { get { return _rowStatusBg; } set { _rowStatusBg = value; OnChanged("RowStatusBg"); } }
+    public string RowStatusBg { get { return _rowStatusBg; } set { _rowStatusBg = value; OnChanged("RowStatusBg"); OnChanged("RowStatusBgBrush"); } }
 
     private string _rowStatusFg = "#A1A1AA";
-    public string RowStatusFg { get { return _rowStatusFg; } set { _rowStatusFg = value; OnChanged("RowStatusFg"); } }
+    public string RowStatusFg { get { return _rowStatusFg; } set { _rowStatusFg = value; OnChanged("RowStatusFg"); OnChanged("RowStatusFgBrush"); } }
+
+    public System.Windows.Media.Brush RowStatusBgBrush {
+        get {
+            try { return new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(_rowStatusBg)); }
+            catch { return System.Windows.Media.Brushes.Transparent; }
+        }
+    }
+    public System.Windows.Media.Brush RowStatusFgBrush {
+        get {
+            try { return new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(_rowStatusFg)); }
+            catch { return System.Windows.Media.Brushes.Gray; }
+        }
+    }
 
     public string RowStatusVisibility { get { return string.IsNullOrEmpty(_rowStatus) ? "Collapsed" : "Visible"; } }
 }
@@ -2490,8 +6812,8 @@ public class WingetItem : INotifyPropertyChanged {
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:sys="clr-namespace:System;assembly=mscorlib"
-    Title="Microsoft Store App Manager"
-    Height="450" Width="720" MinHeight="420" MinWidth="660"
+    Title="Microsoft Store App Manager  v2.4.6"
+    Height="540" Width="885" MinHeight="540" MinWidth="885"
     Background="Transparent"
     WindowStartupLocation="CenterScreen"
     WindowStyle="None"
@@ -2505,6 +6827,7 @@ public class WingetItem : INotifyPropertyChanged {
     FontFamily="Segoe UI">
 
   <Window.Resources>
+    <sys:Double x:Key="CardCellW">210</sys:Double>
     <SolidColorBrush x:Key="AccentBrush"   Color="#F2F2F4"/>
     <SolidColorBrush x:Key="AccentHover"   Color="#D4D4DA"/>
     <SolidColorBrush x:Key="AccentPress"   Color="#B0B0B8"/>
@@ -2513,9 +6836,9 @@ public class WingetItem : INotifyPropertyChanged {
     <SolidColorBrush x:Key="SidebarBrush"  Color="#101013"/>
     <SolidColorBrush x:Key="CardBrush"     Color="#1E1E22"/>
     <SolidColorBrush x:Key="ListBrush"     Color="#141417"/>
-    <SolidColorBrush x:Key="TextPrimary"   Color="#F2F2F4"/>
-    <SolidColorBrush x:Key="TextSecondary" Color="#A8A8B0"/>
-    <SolidColorBrush x:Key="TextDisabled"  Color="#6E6E78"/>
+    <SolidColorBrush x:Key="TextPrimary"   Color="#F4F4F6"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#B8B8C2"/>
+    <SolidColorBrush x:Key="TextDisabled"  Color="#8A8A96"/>
     <SolidColorBrush x:Key="RowAlt"        Color="#1A1A1F"/>
     <SolidColorBrush x:Key="BorderColor"   Color="#2E2E36"/>
     <!-- Theme-aware semantic and surface brushes -->
@@ -2525,7 +6848,7 @@ public class WingetItem : INotifyPropertyChanged {
     <SolidColorBrush x:Key="MenuBg"         Color="#1C1C21"/>
     <SolidColorBrush x:Key="MenuHover"      Color="#2A2A30"/>
     <SolidColorBrush x:Key="TitleBarBg"     Color="#101013"/>
-    <SolidColorBrush x:Key="TitleBarFg"     Color="#B9B9C2"/>
+    <SolidColorBrush x:Key="TitleBarFg"     Color="#E2E2E8"/>
     <SolidColorBrush x:Key="NavSelectedBg"  Color="#26262B"/>
     <SolidColorBrush x:Key="NavIconBoxBg"   Color="#24242A"/>
     <SolidColorBrush x:Key="SubtleBorder"   Color="#2A2A31"/>
@@ -2544,8 +6867,6 @@ public class WingetItem : INotifyPropertyChanged {
     <SolidColorBrush x:Key="InfoBg"         Color="#26262B"/>
     <SolidColorBrush x:Key="UpdateRowBg"    Color="#1CFFFFFF"/>
     <SolidColorBrush x:Key="ScrollThumb"    Color="#3A3A42"/>
-    <sys:String x:Key="LocCardInstall">Install</sys:String>
-    <sys:String x:Key="LocCardOpen">Folder</sys:String>
 
     <!-- ==================== Theme-aware ToolTip Style ==================== -->
     <Style TargetType="ToolTip">
@@ -2916,7 +7237,7 @@ public class WingetItem : INotifyPropertyChanged {
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource CardBrush}"/>
                 <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
                 <Setter TargetName="bd" Property="BorderThickness" Value="1"/>
-                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                <Setter TargetName="bd" Property="Opacity" Value="0.78"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextDisabled}"/>
               </Trigger>
             </ControlTemplate.Triggers>
@@ -2954,7 +7275,7 @@ public class WingetItem : INotifyPropertyChanged {
                 <Setter Property="Foreground" Value="{DynamicResource TextDisabled}"/>
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource CardBrush}"/>
                 <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
-                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                <Setter TargetName="bd" Property="Opacity" Value="0.78"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -3015,7 +7336,6 @@ public class WingetItem : INotifyPropertyChanged {
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource NavSelectedBg}"/>
                 <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-                <Setter Property="FontWeight" Value="SemiBold"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -3183,7 +7503,7 @@ public class WingetItem : INotifyPropertyChanged {
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource BorderColor}"/>
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
-                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                <Setter TargetName="bd" Property="Opacity" Value="0.68"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -3340,7 +7660,7 @@ public class WingetItem : INotifyPropertyChanged {
                          VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis"
                          IsHitTestVisible="False"
-                         Opacity="0.65"
+                         Opacity="0.86"
                          Visibility="Collapsed"/>
               <ToggleButton x:Name="ToggleButton"
                             Grid.Column="1"
@@ -3348,7 +7668,7 @@ public class WingetItem : INotifyPropertyChanged {
                             Margin="2,0,2,0"
                             IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
                             Focusable="False" ClickMode="Press"
-                            Cursor="Hand" Opacity="0.65">
+                            Cursor="Hand" Opacity="0.88">
                 <ToggleButton.Template>
                   <ControlTemplate TargetType="ToggleButton">
                     <Border x:Name="tb" Background="Transparent" CornerRadius="11">
@@ -3783,7 +8103,7 @@ public class WingetItem : INotifyPropertyChanged {
                            VerticalAlignment="Center"
                            TextTrimming="CharacterEllipsis"
                            IsHitTestVisible="False"
-                           Opacity="0.55"
+                           Opacity="0.84"
                            Visibility="Collapsed"/>
               </Grid>
             </Border>
@@ -3830,7 +8150,7 @@ public class WingetItem : INotifyPropertyChanged {
                          VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis"
                          IsHitTestVisible="False"
-                         Opacity="0.6"
+                         Opacity="0.85"
                          Visibility="Collapsed"/>
             </Grid>
             <ControlTemplate.Triggers>
@@ -3850,7 +8170,7 @@ public class WingetItem : INotifyPropertyChanged {
   <Border x:Name="outerWindowBorder" CornerRadius="0" BorderThickness="1"
           BorderBrush="{DynamicResource BorderColor}"
           Background="{DynamicResource SidebarBrush}">
-    <Grid>
+    <Grid x:Name="rootGrid">
       <Grid.RowDefinitions>
         <RowDefinition Height="28"/>
         <RowDefinition Height="*"/>
@@ -3864,7 +8184,7 @@ public class WingetItem : INotifyPropertyChanged {
         </Grid.ColumnDefinitions>
 
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-          <TextBlock x:Name="txtTitleBar" Text="Microsoft Store App Manager"
+          <TextBlock x:Name="txtTitleBar" Text="Microsoft Store App Manager  v2.4.6"
                      Foreground="{DynamicResource TitleBarFg}" FontSize="11.5"
                      VerticalAlignment="Center"/>
         </StackPanel>
@@ -3878,7 +8198,7 @@ public class WingetItem : INotifyPropertyChanged {
       </Grid>
 
       <!-- ==================== Main Content ==================== -->
-      <Grid Grid.Row="1">
+      <Grid x:Name="mainAreaGrid" Grid.Row="1">
         <Grid.ColumnDefinitions>
           <ColumnDefinition x:Name="colSidebar" Width="Auto" MinWidth="156" MaxWidth="270"/>
           <ColumnDefinition Width="*"/>
@@ -3888,7 +8208,7 @@ public class WingetItem : INotifyPropertyChanged {
         <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" BorderThickness="0">
           <DockPanel Margin="10,10,8,10">
             <!-- Brand Card -->
-            <Border DockPanel.Dock="Top" Margin="0,0,0,10" Padding="8,6"
+            <Border x:Name="brandCard" DockPanel.Dock="Top" Margin="0,0,0,10" Padding="8,6"
                     CornerRadius="10" Background="{DynamicResource CardBrush}"
                     BorderBrush="{DynamicResource BorderColor}" BorderThickness="1">
               <Border.Triggers>
@@ -4042,6 +8362,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="36"/>
                   </Grid.ColumnDefinitions>
                   <Border Grid.Column="0" Width="20" Height="20" CornerRadius="5" Margin="0,0,7,0" VerticalAlignment="Center">
                     <Border.Style>
@@ -4073,6 +8394,10 @@ public class WingetItem : INotifyPropertyChanged {
                     </Viewbox>
                   </Border>
                   <TextBlock x:Name="navFetch" Grid.Column="1" Text="Get Packages" FontSize="11.5" VerticalAlignment="Center"/>
+                  <Border x:Name="bdNavFetchBadge" Grid.Column="2" CornerRadius="7" Padding="5,0.5" Margin="4,0,0,0"
+                          Background="{DynamicResource MenuHover}" VerticalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock x:Name="lblNavFetchBadge" Text="0" FontSize="9.5" Foreground="{DynamicResource TextSecondary}"/>
+                  </Border>
                 </Grid>
               </ListBoxItem>
 
@@ -4082,7 +8407,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="36"/>
                   </Grid.ColumnDefinitions>
                   <Border Grid.Column="0" Width="20" Height="20" CornerRadius="5" Margin="0,0,7,0" VerticalAlignment="Center">
                     <Border.Style>
@@ -4116,7 +8441,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <TextBlock x:Name="navInstalled" Grid.Column="1" Text="Installed" FontSize="11.5" VerticalAlignment="Center"/>
                   <Border x:Name="bdNavInstalledBadge" Grid.Column="2" CornerRadius="7" Padding="5,0.5" Margin="4,0,0,0"
                           Background="{DynamicResource MenuHover}" VerticalAlignment="Center" Visibility="Collapsed">
-                    <TextBlock x:Name="lblNavInstalledBadge" Text="0" FontSize="9.5" Foreground="{DynamicResource SuccessFg}"/>
+                    <TextBlock x:Name="lblNavInstalledBadge" Text="0" FontSize="9.5" Foreground="{DynamicResource TextSecondary}"/>
                   </Border>
                 </Grid>
               </ListBoxItem>
@@ -4127,7 +8452,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="36"/>
                   </Grid.ColumnDefinitions>
                   <Border Grid.Column="0" Width="20" Height="20" CornerRadius="5" Margin="0,0,7,0" VerticalAlignment="Center">
                     <Border.Style>
@@ -4161,7 +8486,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <TextBlock x:Name="navWinget" Grid.Column="1" Text="Winget" FontSize="11.5" VerticalAlignment="Center"/>
                   <Border x:Name="bdNavWingetBadge" Grid.Column="2" CornerRadius="7" Padding="5,0.5" Margin="4,0,0,0"
                           Background="{DynamicResource MenuHover}" VerticalAlignment="Center" Visibility="Collapsed">
-                    <TextBlock x:Name="lblNavWingetBadge" Text="0" FontSize="9.5" Foreground="{DynamicResource SuccessFg}"/>
+                    <TextBlock x:Name="lblNavWingetBadge" Text="0" FontSize="9.5" Foreground="{DynamicResource TextSecondary}"/>
                   </Border>
                 </Grid>
               </ListBoxItem>
@@ -4463,10 +8788,11 @@ public class WingetItem : INotifyPropertyChanged {
                 </Grid>
               </Border>
 
-              <!-- Helper Hint + Local File Pill Button -->
+              <!-- Helper Hint + Local File & Select All Buttons -->
               <Grid Margin="0,8,0,0">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <TextBlock x:Name="lblFetchHint" Grid.Column="0"
@@ -4476,8 +8802,14 @@ public class WingetItem : INotifyPropertyChanged {
                 <Button x:Name="btnBrowse" Grid.Column="1"
                         Content="Add local file"
                         Style="{StaticResource SubtlePillBtn}"
-                        VerticalAlignment="Center"
+                        VerticalAlignment="Center" Margin="0,0,6,0"
                         ToolTip="Browse for local .appx/.msix package files"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                  <Button x:Name="btnFetchSelectAll" Content="Select All"
+                          Style="{StaticResource SubtlePillBtn}" Height="24" Padding="10,0" FontSize="10" Margin="0,0,6,0"/>
+                  <Button x:Name="btnFetchDeselectAll" Content="Deselect All"
+                          Style="{StaticResource SubtlePillBtn}" Height="24" Padding="10,0" FontSize="10"/>
+                </StackPanel>
               </Grid>
 
               <!-- Hidden compatibility controls -->
@@ -4592,45 +8924,39 @@ public class WingetItem : INotifyPropertyChanged {
           </Border>
 
           <!-- Clean Airy Filter & Scope Strip -->
-          <Grid Grid.Row="1" Margin="2,8,2,0">
+          <Grid Grid.Row="1" Margin="2,10,2,0">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
               <CheckBox x:Name="chkInstalledAll" IsThreeState="True"
-                        Content="Select All" Foreground="{DynamicResource TextSecondary}"
-                        FontSize="10" VerticalAlignment="Center" Margin="0,0,10,2"
+                        Content="Select All" Foreground="{DynamicResource TextPrimary}"
+                        FontSize="10.5" VerticalAlignment="Center" Margin="0,0,14,0"
                         ToolTip="Check or uncheck all installed apps"/>
               <CheckBox x:Name="chkShowSystemApps"
-                        Content="Show system apps" Foreground="{DynamicResource TextSecondary}"
-                        FontSize="10" VerticalAlignment="Center" Margin="0,0,10,2"
+                        Content="Show system apps" Foreground="{DynamicResource TextPrimary}"
+                        FontSize="10.5" VerticalAlignment="Center" Margin="0,0,14,0"
                         ToolTip="Include Windows system components in the list"/>
               <CheckBox x:Name="chkInstUpdatesOnly"
-                        Content="Updates only" Foreground="{DynamicResource TextSecondary}"
-                        FontSize="10" VerticalAlignment="Center" Margin="0,0,12,2"
+                        Content="Updates only" Foreground="{DynamicResource TextPrimary}"
+                        FontSize="10.5" VerticalAlignment="Center" Margin="0,0,16,0"
                         ToolTip="Show only apps with an available Store update"/>
-              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,2">
-                <TextBlock x:Name="lblInstallLabel" Text="Install:" Foreground="{DynamicResource TextSecondary}"
-                           FontSize="10" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                <RadioButton x:Name="radAllUsers" Content="All Users"
-                             Foreground="{DynamicResource TextPrimary}" FontSize="10"
-                             IsChecked="True" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                <RadioButton x:Name="radCurrentUser" Content="Current User"
-                             Foreground="{DynamicResource TextPrimary}" FontSize="10"
-                             VerticalAlignment="Center"/>
-              </StackPanel>
+              <TextBlock x:Name="lblInstallLabel" Text="Install:" Foreground="{DynamicResource TextSecondary}"
+                         FontSize="10.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+              <RadioButton x:Name="radAllUsers" Content="All Users"
+                           Foreground="{DynamicResource TextPrimary}" FontSize="10.5"
+                           IsChecked="True" Margin="0,0,10,0" VerticalAlignment="Center"/>
+              <RadioButton x:Name="radCurrentUser" Content="Current User"
+                           Foreground="{DynamicResource TextPrimary}" FontSize="10.5"
+                           VerticalAlignment="Center"/>
             </WrapPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
-              <Button x:Name="btnUpdateSelected" Content="Update Selected"
-                      Style="{StaticResource CapsuleAccentBtn}" IsEnabled="False" Height="24" Padding="10,0"
-                      FontSize="10" Margin="0,0,5,0"
-                      ToolTip="Update checked apps that have a newer Store version"/>
-              <Button x:Name="btnUninstallSelected" Content="Uninstall Selected"
-                      Style="{StaticResource SubtlePillBtn}" IsEnabled="False" Height="24" Padding="9,0"
-                      FontSize="10"
-                      Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}"
-                      ToolTip="Uninstall checked apps from this PC"/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+              <Button x:Name="btnInstViewToggle" Content="▦" Width="28" Height="24" Margin="6,0,0,0"
+                      Padding="0" FontSize="12" FontWeight="Bold" ToolTip="Switch to grid view"
+                      Background="Transparent" Foreground="{DynamicResource TextSecondary}"
+                      BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" Cursor="Hand"
+                      VerticalAlignment="Center"/>
             </StackPanel>
           </Grid>
 
@@ -4644,19 +8970,14 @@ public class WingetItem : INotifyPropertyChanged {
                        Text="Scanning..." Foreground="{DynamicResource TextPrimary}"
                        FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"
                        Margin="0,0,10,0" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="lblInstFetchStatus" Grid.Column="1"
-                       Text="" Foreground="{DynamicResource TextSecondary}"
-                       FontSize="10" VerticalAlignment="Center"
-                       TextTrimming="CharacterEllipsis"/>
           </Grid>
-
-          <ProgressBar x:Name="progInstalledTab" Grid.Row="3" Style="{StaticResource ThinProg}"
-                       Height="3" Value="0" Maximum="100"
-                       Margin="0,5,0,0" Visibility="Collapsed"/>
         </Grid>
 
             <!-- ==================== Tab 0: Grouped Card Results (Fetch Packages) ==================== -->
             <Grid x:Name="pnlFetch" Grid.Row="3" Margin="14,0,14,12" Visibility="Visible" Background="Transparent">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+              </Grid.RowDefinitions>
               <Grid.ContextMenu>
                 <ContextMenu x:Name="ctxFetchMenu" Background="{DynamicResource MenuBg}" BorderBrush="{DynamicResource InputBorder}" BorderThickness="1">
                   <MenuItem x:Name="ctxCopyName"    Header="Copy File Name"          Foreground="{DynamicResource TextPrimary}"/>
@@ -4688,8 +9009,38 @@ public class WingetItem : INotifyPropertyChanged {
                 </DataGrid.Columns>
               </DataGrid>
 
-              <ScrollViewer x:Name="svFetchResults" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Background="Transparent">
+              <ScrollViewer x:Name="svFetchResults" Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Background="Transparent">
                 <StackPanel Margin="0,0,0,2">
+
+                  <!-- Paid Store App License Warning Banner (0x803F8001) -->
+                  <Border x:Name="bdFetchPaidWarn" Visibility="Collapsed"
+                          Background="{DynamicResource WarningBg}"
+                          BorderBrush="{DynamicResource WarningFg}"
+                          BorderThickness="1" CornerRadius="9"
+                          Padding="11,8" Margin="0,0,0,8">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Grid.Column="0" Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets"
+                                 FontSize="15" Foreground="{DynamicResource WarningFg}"
+                                 VerticalAlignment="Top" Margin="0,2,9,0"/>
+                      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblFetchPaidTitle" Text="Paid Microsoft Store package"
+                                   Foreground="{DynamicResource WarningFg}" FontSize="11" FontWeight="SemiBold"
+                                   TextWrapping="Wrap"/>
+                        <TextBlock x:Name="lblFetchPaidMsg" Text=""
+                                   Foreground="{DynamicResource WarningFg}" FontSize="10" Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                      </StackPanel>
+                      <Button x:Name="btnFetchPaidOpenStore" Grid.Column="2" Content="Open Store"
+                              Style="{StaticResource SubtlePillBtn}" Height="24" Padding="10,0" FontSize="10"
+                              Foreground="{DynamicResource WarningFg}" BorderBrush="{DynamicResource WarningFg}"
+                              VerticalAlignment="Center"/>
+                    </Grid>
+                  </Border>
 
                   <!-- 1. Main Package Hero Card(s) -->
                   <ItemsControl x:Name="icFetchMain">
@@ -4735,6 +9086,27 @@ public class WingetItem : INotifyPropertyChanged {
                                   <Border.Background>
                                     <ImageBrush ImageSource="{Binding Icon}" Stretch="UniformToFill"/>
                                   </Border.Background>
+                                </Border>
+                                <Border CornerRadius="8" Background="{DynamicResource CapsulePillBg}"
+                                        Visibility="{Binding IconLoadingVisibility}">
+                                  <Grid Width="22" Height="22">
+                                    <Path Stroke="{DynamicResource AccentBrush}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Data="M 11,2.5 A 8.5,8.5 0 0 1 19.5,11" RenderTransformOrigin="0.5,0.5">
+                                      <Path.RenderTransform>
+                                        <RotateTransform x:Name="rtIconSpinCard" Angle="0"/>
+                                      </Path.RenderTransform>
+                                      <Path.Triggers>
+                                        <EventTrigger RoutedEvent="Path.Loaded">
+                                          <BeginStoryboard>
+                                            <Storyboard RepeatBehavior="Forever">
+                                              <DoubleAnimation Storyboard.TargetName="rtIconSpinCard"
+                                                               Storyboard.TargetProperty="Angle" From="0" To="360" Duration="0:0:0.9"/>
+                                            </Storyboard>
+                                          </BeginStoryboard>
+                                        </EventTrigger>
+                                      </Path.Triggers>
+                                    </Path>
+                                  </Grid>
                                 </Border>
                               </Grid>
 
@@ -4845,12 +9217,26 @@ public class WingetItem : INotifyPropertyChanged {
                             <Grid>
                               <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                               </Grid.ColumnDefinitions>
                               <CheckBox Grid.Column="0"
                                         IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                        VerticalAlignment="Top" Margin="0,1,6,0"/>
-                              <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                        VerticalAlignment="Center" Margin="0,0,7,0"/>
+                              <Grid Grid.Column="1" Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center">
+                                <Border CornerRadius="6" Background="{DynamicResource CapsulePillBg}">
+                                  <TextBlock Text="{Binding Initial}" Visibility="{Binding InitialVisibility}"
+                                             FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}"
+                                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <Border CornerRadius="6" Visibility="{Binding IconVisibility}"
+                                        RenderOptions.BitmapScalingMode="HighQuality">
+                                  <Border.Background>
+                                    <ImageBrush ImageSource="{Binding Icon}" Stretch="UniformToFill"/>
+                                  </Border.Background>
+                                </Border>
+                              </Grid>
+                              <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding ShortName}" Foreground="{DynamicResource TextPrimary}"
                                            FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Text="{Binding DepSubText}" Foreground="{DynamicResource TextSecondary}"
@@ -4904,6 +9290,7 @@ public class WingetItem : INotifyPropertyChanged {
                             <Grid>
                               <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -4912,19 +9299,32 @@ public class WingetItem : INotifyPropertyChanged {
                               <CheckBox Grid.Column="0"
                                         IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                         VerticalAlignment="Center" Margin="0,0,8,0"/>
-                              <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                              <Grid Grid.Column="1" Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center">
+                                <Border CornerRadius="6" Background="{DynamicResource CapsulePillBg}">
+                                  <TextBlock Text="{Binding Initial}" Visibility="{Binding InitialVisibility}"
+                                             FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}"
+                                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <Border CornerRadius="6" Visibility="{Binding IconVisibility}"
+                                        RenderOptions.BitmapScalingMode="HighQuality">
+                                  <Border.Background>
+                                    <ImageBrush ImageSource="{Binding Icon}" Stretch="UniformToFill"/>
+                                  </Border.Background>
+                                </Border>
+                              </Grid>
+                              <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,8,0">
                                 <TextBlock Text="{Binding ShortName}" Foreground="{DynamicResource TextPrimary}"
                                            FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource TextSecondary}"
                                            FontSize="9.5" TextTrimming="CharacterEllipsis"/>
                               </StackPanel>
-                              <TextBlock Grid.Column="2" Text="{Binding Version}"
+                              <TextBlock Grid.Column="3" Text="{Binding Version}"
                                          Foreground="{DynamicResource TextSecondary}" FontSize="10.5"
                                          VerticalAlignment="Center" Margin="0,0,10,0"/>
-                              <TextBlock Grid.Column="3" Text="{Binding SizeText}"
+                              <TextBlock Grid.Column="4" Text="{Binding SizeText}"
                                          Foreground="{DynamicResource TextSecondary}" FontSize="10.5"
                                          VerticalAlignment="Center" Margin="0,0,8,0"/>
-                              <Border Grid.Column="4" CornerRadius="4" Padding="5,1.5"
+                              <Border Grid.Column="5" CornerRadius="4" Padding="5,1.5"
                                       Background="{Binding StatusBg}" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding Status}" Foreground="{Binding StatusFg}"
                                            FontSize="9" FontWeight="SemiBold"/>
@@ -4939,10 +9339,10 @@ public class WingetItem : INotifyPropertyChanged {
                 </StackPanel>
               </ScrollViewer>
 
-              <TextBlock x:Name="lblFetchEmpty"
+              <TextBlock x:Name="lblFetchEmpty" Grid.Row="0"
                          Text="No packages loaded. Select an app or paste a Microsoft Store URL above and click Fetch."
                          Foreground="{DynamicResource TextSecondary}"
-                         FontSize="11" Opacity="0.55"
+                         FontSize="11" Opacity="0.88"
                          HorizontalAlignment="Center" VerticalAlignment="Center"
                          TextWrapping="Wrap" TextAlignment="Center"
                          MaxWidth="420" Margin="24,0" IsHitTestVisible="False" Visibility="Visible"/>
@@ -4978,7 +9378,7 @@ public class WingetItem : INotifyPropertyChanged {
                   </ContextMenu>
                 </DataGrid.ContextMenu>
                 <DataGrid.Columns>
-                  <DataGridTemplateColumn Width="32" MinWidth="32" CanUserResize="False" CanUserSort="False">
+                  <DataGridTemplateColumn Width="36" MinWidth="36" CanUserResize="False" CanUserSort="False">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
                         <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
@@ -4986,7 +9386,7 @@ public class WingetItem : INotifyPropertyChanged {
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTemplateColumn Width="26" MinWidth="26" CanUserResize="False" CanUserSort="False" IsReadOnly="True">
+                  <DataGridTemplateColumn Width="30" MinWidth="30" CanUserResize="False" CanUserSort="False" IsReadOnly="True">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
                         <Grid Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
@@ -4998,6 +9398,9 @@ public class WingetItem : INotifyPropertyChanged {
                                   <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
                                     <Setter Property="Visibility" Value="Visible"/>
                                   </DataTrigger>
+                                  <DataTrigger Binding="{Binding IconLoading}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                  </DataTrigger>
                                 </Style.Triggers>
                               </Style>
                             </Border.Style>
@@ -5005,41 +9408,62 @@ public class WingetItem : INotifyPropertyChanged {
                                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
                           </Border>
                           <Image Source="{Binding Icon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                          <Border CornerRadius="5" Background="{DynamicResource MenuHover}"
+                                  Visibility="{Binding IconLoadingVisibility}">
+                            <Grid Width="14" Height="14">
+                              <Path Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                    Data="M 7,1.5 A 5.5,5.5 0 0 1 12.5,7" RenderTransformOrigin="0.5,0.5">
+                                <Path.RenderTransform>
+                                  <RotateTransform x:Name="rtIconSpinGrid" Angle="0"/>
+                                </Path.RenderTransform>
+                                <Path.Triggers>
+                                  <EventTrigger RoutedEvent="Path.Loaded">
+                                    <BeginStoryboard>
+                                      <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="rtIconSpinGrid"
+                                                         Storyboard.TargetProperty="Angle" From="0" To="360" Duration="0:0:0.9"/>
+                                      </Storyboard>
+                                    </BeginStoryboard>
+                                  </EventTrigger>
+                                </Path.Triggers>
+                              </Path>
+                            </Grid>
+                          </Border>
                         </Grid>
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTextColumn Header="Application" Binding="{Binding FileName}" Width="*" MinWidth="135" IsReadOnly="True">
+                  <DataGridTextColumn Header="Application" Binding="{Binding FileName}" Width="2*" MinWidth="190" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="8,4"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="VerticalAlignment" Value="Center"/>
                         <Setter Property="Foreground" Value="{Binding RowFg}"/>
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTextColumn Header="Installed Version" Binding="{Binding Version}" Width="88" MinWidth="74" IsReadOnly="True">
+                  <DataGridTextColumn Header="Installed Version" Binding="{Binding Version}" Width="112" MinWidth="92" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="8,4"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="VerticalAlignment" Value="Center"/>
                         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTextColumn Header="Store Version" Binding="{Binding SizeText}" Width="86" MinWidth="74" IsReadOnly="True">
+                  <DataGridTextColumn Header="Store Version" Binding="{Binding SizeText}" Width="108" MinWidth="88" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="8,4"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="VerticalAlignment" Value="Center"/>
                         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTemplateColumn Header="Status" Width="116" MinWidth="102" IsReadOnly="True" SortMemberPath="Status">
+                  <DataGridTemplateColumn Header="Status" Width="134" MinWidth="108" IsReadOnly="True" SortMemberPath="Status">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
                         <Border CornerRadius="10" Padding="8,2" Margin="6,3"
@@ -5052,13 +9476,147 @@ public class WingetItem : INotifyPropertyChanged {
                   </DataGridTemplateColumn>
                 </DataGrid.Columns>
               </DataGrid>
+              <!-- Kart/ızgara görünümü (liste ile geçiş yapılabilir) -->
+              <ScrollViewer x:Name="svCardsInstalled" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <ItemsControl x:Name="cardsInstalled" Margin="8">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border Margin="4" Padding="10,9" Cursor="Hand" Width="{DynamicResource CardCellW}"
+                              Background="{DynamicResource ListBrush}" BorderBrush="{DynamicResource BorderColor}"
+                              BorderThickness="1" CornerRadius="8" Tag="{Binding}">
+                        <Grid>
+                          <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                          </Grid.RowDefinitions>
+                          <DockPanel Grid.Row="0" Margin="0,0,0,5">
+                            <CheckBox DockPanel.Dock="Right" VerticalAlignment="Top"
+                                      IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                            <Grid Width="36" Height="36" Margin="0,0,9,0" VerticalAlignment="Top" DockPanel.Dock="Left">
+                              <Border CornerRadius="8" Background="{DynamicResource MenuHover}">
+                                <Border.Style>
+                                  <Style TargetType="Border">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                      <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                      </DataTrigger>
+                                      <DataTrigger Binding="{Binding IconLoading}" Value="True">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                      </DataTrigger>
+                                    </Style.Triggers>
+                                  </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding Initial}" FontSize="13" FontWeight="Bold"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                              </Border>
+                              <Image Source="{Binding Icon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                              <TextBlock Text="…" FontSize="15" FontWeight="Bold"
+                                         Foreground="{DynamicResource AccentBrush}"
+                                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                                         Visibility="{Binding IconLoadingVisibility}"/>
+                            </Grid>
+                            <TextBlock Text="{Binding DisplayName}" FontSize="11" FontWeight="SemiBold"
+                                       Foreground="{Binding RowFg}" TextWrapping="Wrap"
+                                       VerticalAlignment="Center" ToolTip="{Binding DisplayName}"/>
+                          </DockPanel>
+                          <TextBlock Grid.Row="1" Text="{Binding DepSubText}" FontSize="9.5" Margin="0,0,0,6"
+                                     Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"/>
+                          <Border Grid.Row="2" Background="{Binding StatusBg}" CornerRadius="8" Padding="8,2"
+                                  HorizontalAlignment="Left">
+                            <TextBlock Text="{Binding Status}" Foreground="{Binding StatusFg}"
+                                       FontSize="9" FontWeight="SemiBold"/>
+                          </Border>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
               <TextBlock x:Name="lblInstalledEmpty"
                          Text="No installed apps match the current filter."
                          Foreground="{DynamicResource TextSecondary}"
-                         FontSize="11" Opacity="0.6"
+                         FontSize="11" Opacity="0.88"
                          HorizontalAlignment="Center" VerticalAlignment="Center"
                          TextWrapping="Wrap" TextAlignment="Center"
                          MaxWidth="380" Margin="24,0" IsHitTestVisible="False" Visibility="Collapsed"/>
+              <!-- Tarama/yükleme örtüsü — animasyon stili Ayarlar'dan seçilir -->
+              <Border x:Name="pnlInstalledLoading" Visibility="Collapsed"
+                      Background="{DynamicResource ListBrush}"
+                      HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Orientation="Vertical">
+                  <Grid x:Name="animInstSpinner" Width="42" Height="42" HorizontalAlignment="Center" Margin="0,0,0,12">
+                    <Ellipse Width="42" Height="42" Stroke="{DynamicResource BorderColor}" StrokeThickness="3.5" Opacity="0.35"/>
+                    <Path Stroke="{DynamicResource AccentBrush}" StrokeThickness="3.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          Data="M 21,3 A 18,18 0 0 1 38.5,24"
+                          RenderTransformOrigin="0.5,0.5">
+                      <Path.RenderTransform>
+                        <RotateTransform x:Name="rtInstSpinner" Angle="0"/>
+                      </Path.RenderTransform>
+                      <Path.Triggers>
+                        <EventTrigger RoutedEvent="Path.Loaded">
+                          <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever">
+                              <DoubleAnimation Storyboard.TargetName="rtInstSpinner"
+                                               Storyboard.TargetProperty="Angle"
+                                               From="0" To="360" Duration="0:0:0.9"/>
+                            </Storyboard>
+                          </BeginStoryboard>
+                        </EventTrigger>
+                      </Path.Triggers>
+                    </Path>
+                  </Grid>
+                  <ProgressBar x:Name="animInstProgress" Width="170" Height="4" Margin="0,0,0,12" Visibility="Collapsed"
+                               Maximum="100" Value="0"
+                               Style="{StaticResource ThinProg}"/>
+                  <StackPanel x:Name="animInstDots" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Ellipse Width="5" Height="5" Margin="3,0" Fill="{DynamicResource AccentBrush}">
+                      <Ellipse.Triggers>
+                        <EventTrigger RoutedEvent="Ellipse.Loaded">
+                          <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever">
+                              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.25" To="1.0" Duration="0:0:0.6" AutoReverse="True"/>
+                            </Storyboard>
+                          </BeginStoryboard>
+                        </EventTrigger>
+                      </Ellipse.Triggers>
+                    </Ellipse>
+                    <Ellipse Width="5" Height="5" Margin="3,0" Fill="{DynamicResource AccentBrush}">
+                      <Ellipse.Triggers>
+                        <EventTrigger RoutedEvent="Ellipse.Loaded">
+                          <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever" BeginTime="0:0:0.2">
+                              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.25" To="1.0" Duration="0:0:0.6" AutoReverse="True"/>
+                            </Storyboard>
+                          </BeginStoryboard>
+                        </EventTrigger>
+                      </Ellipse.Triggers>
+                    </Ellipse>
+                    <Ellipse Width="5" Height="5" Margin="3,0" Fill="{DynamicResource AccentBrush}">
+                      <Ellipse.Triggers>
+                        <EventTrigger RoutedEvent="Ellipse.Loaded">
+                          <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever" BeginTime="0:0:0.4">
+                              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.25" To="1.0" Duration="0:0:0.6" AutoReverse="True"/>
+                            </Storyboard>
+                          </BeginStoryboard>
+                        </EventTrigger>
+                      </Ellipse.Triggers>
+                    </Ellipse>
+                  </StackPanel>
+                  <TextBlock x:Name="lblInstLoading" Text="Scanning installed apps..."
+                             Foreground="{DynamicResource TextPrimary}" FontSize="12" FontWeight="SemiBold"
+                             HorizontalAlignment="Center" Margin="0,0,0,4"/>
+                  <TextBlock x:Name="lblInstLoadingSub" Text=""
+                             Foreground="{DynamicResource TextSecondary}" FontSize="10"
+                             HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="340" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
                     </Grid>
                   </Border>
             </Grid>
@@ -5075,6 +9633,8 @@ public class WingetItem : INotifyPropertyChanged {
                     <Button x:Name="btnDlRefresh"    Content="Refresh"           Style="{StaticResource SubtlePillBtn}" Height="24" Padding="12,0" Margin="0,0,6,0" ToolTip="Refresh list of downloaded files"/>
                     <Button x:Name="btnDlOpenFolder" Content="Open Folder"       Style="{StaticResource SubtlePillBtn}" Height="24" Padding="12,0" Margin="0,0,6,0" ToolTip="Open download folder in Explorer"/>
                     <Button x:Name="btnDlCleanPart"  Content="Clean .part Files" Style="{StaticResource SubtlePillBtn}" Height="24" Padding="12,0" ToolTip="Delete incomplete .part download files"/>
+                    <Button x:Name="btnDlClear"      Content="Clear"            Style="{StaticResource SubtlePillBtn}" Height="24" Padding="12,0" Margin="6,0,0,0"
+                            Foreground="{DynamicResource DangerFg}" ToolTip="Delete all downloaded package files and clear the list"/>
                   </StackPanel>
                 </Border>
                 <!-- Summary card with full-width progress bar -->
@@ -5128,17 +9688,17 @@ public class WingetItem : INotifyPropertyChanged {
                             <TextBlock Text="{Binding FileName}" Foreground="{DynamicResource TextPrimary}" FontSize="10.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                             <StackPanel Orientation="Horizontal" Margin="0,2,0,4">
                               <TextBlock Text="{Binding Status}" Foreground="{DynamicResource AccentBrush}" FontSize="9.5" FontWeight="SemiBold"/>
-                              <TextBlock Text="  ·  " Foreground="{DynamicResource TextDisabled}" FontSize="9.5"/>
+                              <TextBlock Text="  ·  " Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
                               <TextBlock Text="{Binding SizeText}" Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
-                              <TextBlock Text="  ·  " Foreground="{DynamicResource TextDisabled}" FontSize="9.5"/>
+                              <TextBlock Text="  ·  " Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
                               <TextBlock Text="{Binding Version}" Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
                             </StackPanel>
                             <ProgressBar Height="3" Background="{DynamicResource BorderColor}" Foreground="{DynamicResource AccentBrush}"
                                          BorderThickness="0" Value="{Binding ProgressPercent}" Maximum="100"/>
                           </StackPanel>
                           <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button x:Name="btnCardInstall" Content="{DynamicResource LocCardInstall}" Style="{StaticResource AccentBtn}" Height="23" Padding="8,0" FontSize="9.5" Margin="0,0,4,0" Tag="{Binding}"/>
-                            <Button x:Name="btnCardOpen"    Content="{DynamicResource LocCardOpen}"    Style="{StaticResource GhostBtn}"  Height="23" Padding="7,0" FontSize="9.5" Margin="0,0,4,0" Tag="{Binding}"/>
+                            <Button x:Name="btnCardInstall" Content="Install" Style="{StaticResource AccentBtn}" Height="23" Padding="8,0" FontSize="9.5" Margin="0,0,4,0" Tag="{Binding}"/>
+                            <Button x:Name="btnCardOpen"    Content="Folder"  Style="{StaticResource GhostBtn}"  Height="23" Padding="7,0" FontSize="9.5" Margin="0,0,4,0" Tag="{Binding}"/>
                             <Button x:Name="btnCardDelete"  Content="✕"       Style="{StaticResource GhostBtn}"  Height="23" Padding="6,0" FontSize="9.5" Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}" Tag="{Binding}"/>
                           </StackPanel>
                         </Grid>
@@ -5149,7 +9709,7 @@ public class WingetItem : INotifyPropertyChanged {
                 <TextBlock x:Name="lblDlEmpty"
                            Text="No downloaded packages found. Fetch and download packages from the Fetch Packages tab."
                            Foreground="{DynamicResource TextSecondary}"
-                           FontSize="11" Opacity="0.6"
+                           FontSize="11" Opacity="0.88"
                            HorizontalAlignment="Center"
                            TextWrapping="Wrap" TextAlignment="Center"
                            Margin="24,18" Visibility="Collapsed"/>
@@ -5169,7 +9729,7 @@ public class WingetItem : INotifyPropertyChanged {
                         <Button x:Name="btnLogClear" Content="Clear Log" Style="{StaticResource GhostBtn}" Height="22" Padding="7,0" FontSize="9.5" ToolTip="Clear installer log output"/>
                       </StackPanel>
                     </Grid>
-                    <TextBox x:Name="txtLog" Background="{DynamicResource ListBrush}" Foreground="{DynamicResource TextSecondary}"
+                    <TextBox x:Name="txtLog" Background="{DynamicResource ListBrush}" Foreground="{DynamicResource TextPrimary}"
                              BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" Padding="6,4"
                              FontFamily="Consolas" FontSize="10"
                              IsReadOnly="True" TextWrapping="Wrap" MaxHeight="155"
@@ -5195,8 +9755,15 @@ public class WingetItem : INotifyPropertyChanged {
                         <TextBlock x:Name="lblSetLangSub" Text="UI display language" Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
                       </StackPanel>
                       <ComboBox x:Name="cmbSettingsLang" Grid.Column="1" Style="{StaticResource CapsulePillCombo}" Width="155" Height="26" VerticalAlignment="Center">
-                        <ComboBoxItem Content="English" IsSelected="True"/>
-                        <ComboBoxItem Content="Türkçe"/>
+                        <ComboBoxItem Content="English"    Tag="EN" IsSelected="True"/>
+                        <ComboBoxItem Content="Deutsch"    Tag="DE"/>
+                        <ComboBoxItem Content="Español"    Tag="ES"/>
+                        <ComboBoxItem Content="Français"   Tag="FR"/>
+                        <ComboBoxItem Content="Italiano"   Tag="IT"/>
+                        <ComboBoxItem Content="Nederlands" Tag="NL"/>
+                        <ComboBoxItem Content="Русский"    Tag="RU"/>
+                        <ComboBoxItem Content="Türkçe"     Tag="TR"/>
+                        <ComboBoxItem Content="Українська" Tag="UK"/>
                       </ComboBox>
                     </Grid>
                     <Separator Background="{DynamicResource BorderColor}" Margin="0,0,0,8"/>
@@ -5270,6 +9837,32 @@ public class WingetItem : INotifyPropertyChanged {
                         <ComboBoxItem Tag="SoftWarm" Content="Soft / Warm"/>
                         <ComboBoxItem Tag="CoolCrisp" Content="Cool / Crisp"/>
                         <ComboBoxItem Tag="AccentTinted" Content="Accent Tinted"/>
+                      </ComboBox>
+                    </Grid>
+                    <Separator Background="{DynamicResource BorderColor}" Margin="0,0,0,8"/>
+                    <Grid Margin="0,0,0,8">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblSetAnim" Text="Loading Animation" Foreground="{DynamicResource TextPrimary}" FontSize="11" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="lblSetAnimSub" Text="Indicator style while Installed / Winget scans run" Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
+                      </StackPanel>
+                      <ComboBox x:Name="cmbSettingsAnim" Grid.Column="1" Style="{StaticResource CapsulePillCombo}" Width="155" Height="26" VerticalAlignment="Center">
+                        <ComboBoxItem Tag="Spinner" Content="Spinner (rotating)" IsSelected="True"/>
+                        <ComboBoxItem Tag="Dots" Content="Dots (bouncing)"/>
+                        <ComboBoxItem Tag="Progress" Content="Progress bar"/>
+                        <ComboBoxItem Tag="None" Content="None (text only)"/>
+                      </ComboBox>
+                    </Grid>
+                    <Separator Background="{DynamicResource BorderColor}" Margin="0,0,0,8"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblSetView" Text="Default App View" Foreground="{DynamicResource TextPrimary}" FontSize="11" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="lblSetViewSub" Text="List or grid (cards) layout for Installed and Winget tabs" Foreground="{DynamicResource TextSecondary}" FontSize="9.5"/>
+                      </StackPanel>
+                      <ComboBox x:Name="cmbSettingsView" Grid.Column="1" Style="{StaticResource CapsulePillCombo}" Width="155" Height="26" VerticalAlignment="Center">
+                        <ComboBoxItem Tag="List" Content="List" IsSelected="True"/>
+                        <ComboBoxItem Tag="Grid" Content="Grid (cards)"/>
                       </ComboBox>
                     </Grid>
                     <Separator Background="{DynamicResource BorderColor}" Margin="0,0,0,8"/>
@@ -5417,6 +10010,24 @@ public class WingetItem : INotifyPropertyChanged {
                       </StackPanel>
                       <Button x:Name="btnCheckWingetVersion" Grid.Column="1" Content="↻ Check" Style="{StaticResource SubtlePillBtn}" Height="26" Padding="10,0" FontSize="10" VerticalAlignment="Center"/>
                     </Grid>
+                    <Separator Background="{DynamicResource BorderColor}" Margin="0,8,0,8"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblSetWingetRepair" Text="Repair Winget" Foreground="{DynamicResource TextPrimary}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left"/>
+                        <TextBlock x:Name="lblSetWingetRepairSub" Text="Re-register App Installer and repair user PATH so winget works in CMD and PowerShell" Foreground="{DynamicResource TextSecondary}" FontSize="9.5" TextWrapping="Wrap" HorizontalAlignment="Left"/>
+                      </StackPanel>
+                      <Button x:Name="btnRepairWinget" Grid.Column="1" Content="⚙ Repair" Style="{StaticResource SubtlePillBtn}" Height="26" Padding="10,0" FontSize="10" VerticalAlignment="Center"/>
+                    </Grid>
+                    <Separator Background="{DynamicResource BorderColor}" Margin="0,8,0,8"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblSetWingetAutoRepair" Text="Auto-Repair Winget" Foreground="{DynamicResource TextPrimary}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left"/>
+                        <TextBlock x:Name="lblSetWingetAutoRepairSub" Text="Automatically re-register App Installer and fix PATH when winget is broken or missing" Foreground="{DynamicResource TextSecondary}" FontSize="9.5" TextWrapping="Wrap" HorizontalAlignment="Left"/>
+                      </StackPanel>
+                      <CheckBox x:Name="chkAutoRepairWinget" Grid.Column="1" VerticalAlignment="Center"/>
+                    </Grid>
                     <TextBlock x:Name="lblWingetUpdateStatus" Text="" Foreground="{DynamicResource SuccessFg}" FontSize="10" Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
                     <ProgressBar x:Name="progWingetUpdate" Style="{StaticResource ThinProg}" Value="0" Maximum="100"
                                  Margin="0,5,0,0" Visibility="Collapsed"/>
@@ -5434,7 +10045,7 @@ public class WingetItem : INotifyPropertyChanged {
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
                       <TextBlock Text="Microsoft Store App Manager" Foreground="{DynamicResource TextPrimary}" FontSize="12.5" FontWeight="Bold"/>
-                      <TextBlock Text="v2.3.2  ·  WPF Edition" Foreground="{DynamicResource TextSecondary}" FontSize="10" Margin="0,2,0,0"/>
+                      <TextBlock x:Name="lblAppVersion" Text="v2.4.6  ·  WPF Edition" Foreground="{DynamicResource TextSecondary}" FontSize="10" Margin="0,2,0,0"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Margin="16,0" VerticalAlignment="Center">
                       <TextBlock x:Name="lblSetRuntimeHdr" Text="RUNTIME" Foreground="{DynamicResource TextSecondary}" FontSize="9" FontWeight="SemiBold"/>
@@ -5446,13 +10057,45 @@ public class WingetItem : INotifyPropertyChanged {
                     </StackPanel>
                   </Grid>
                 </Border>
+
+                <!-- Update -->
+                <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,10,0,0">
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                        <TextBlock x:Name="lblUpdateHdr" Text="UPDATE" Foreground="{DynamicResource TextSecondary}" FontSize="9.5" FontWeight="SemiBold" Margin="0,0,0,3"/>
+                        <TextBlock x:Name="lblUpdateStatus" Text="v2.4.6" Foreground="{DynamicResource TextSecondary}" FontSize="10" TextWrapping="Wrap"/>
+                      </StackPanel>
+                      <Button x:Name="btnCheckUpdate" Grid.Column="1" Content="Check" Style="{StaticResource SubtlePillBtn}"
+                              Height="26" Padding="10,0" FontSize="10" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                      <Button x:Name="btnApplyUpdate" Grid.Column="2" Content="Update" Style="{StaticResource AccentBtn}"
+                              Height="26" Padding="10,0" FontSize="10" VerticalAlignment="Center" Visibility="Collapsed"/>
+                    </Grid>
+                    <Separator Background="{DynamicResource BorderColor}" Margin="0,8,0,8"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="lblSetUpdateChecks" Text="Update Checks" Foreground="{DynamicResource TextPrimary}" FontSize="11" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="lblSetUpdateChecksSub" Text="Check GitHub for a new version on startup and ask before downloading" Foreground="{DynamicResource TextSecondary}" FontSize="9.5" TextWrapping="Wrap" HorizontalAlignment="Left"/>
+                      </StackPanel>
+                      <CheckBox x:Name="chkUpdateChecks" Grid.Column="1" VerticalAlignment="Center" IsChecked="True"/>
+                    </Grid>
+                  </StackPanel>
+                </Border>
               </StackPanel>
             </ScrollViewer>
 
             <!-- Winget (index 2 - unified Fetch Capsule style) -->
             <Grid x:Name="pnlWinget" Visibility="Collapsed" Margin="0,12,0,0">
               <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
@@ -5519,17 +10162,6 @@ public class WingetItem : INotifyPropertyChanged {
                       </ContextMenu>
                     </Button.ContextMenu>
                   </Button>
-                  <Grid Grid.Column="6" Margin="5,0,0,0" VerticalAlignment="Center">
-                    <Button x:Name="btnWingetUpgrade" Content="⬆ Upgrade All"
-                            Style="{StaticResource CapsuleAccentBtn}" Height="26" MinWidth="112" Padding="14,0" IsEnabled="False"
-                            ToolTip="Upgrade all packages that have an available update"/>
-                    <Button x:Name="btnWingetCancel" Content="✕ Cancel"
-                            Style="{StaticResource SubtlePillBtn}" Height="26" MinWidth="88" Padding="12,0"
-                            FontWeight="SemiBold"
-                            Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}"
-                            Visibility="Collapsed"
-                            ToolTip="Cancel active Winget operation"/>
-                  </Grid>
                 </Grid>
               </Border>
 
@@ -5541,25 +10173,26 @@ public class WingetItem : INotifyPropertyChanged {
                   <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <CheckBox x:Name="chkWingetShowUpdates" Grid.Column="0" Content="Show Updates Only"
-                          Foreground="{DynamicResource TextSecondary}" FontSize="10.5" VerticalAlignment="Center"/>
+                          Foreground="{DynamicResource TextPrimary}" FontSize="10.5" VerticalAlignment="Center"/>
                 <CheckBox x:Name="chkWingetAllUsers" Grid.Column="1" Content="All Users Scope"
-                          Foreground="{DynamicResource TextSecondary}" FontSize="10.5" Margin="16,0,0,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="lblWingetCount" Grid.Column="2" Text=""
-                           Foreground="{DynamicResource TextSecondary}" FontSize="10.5"
-                           VerticalAlignment="Center" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                          Foreground="{DynamicResource TextPrimary}" FontSize="10.5" Margin="16,0,0,0" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
+                  <CheckBox x:Name="chkWingetSelAll" Content="All" Foreground="{DynamicResource TextPrimary}"
+                            FontSize="10" VerticalAlignment="Center" Margin="0,0,8,0" Visibility="Collapsed"
+                            ToolTip="Select or unselect all visible packages"/>
+                  <TextBlock x:Name="lblWingetCount" Text=""
+                             Foreground="{DynamicResource TextSecondary}" FontSize="10.5"
+                             VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <Button x:Name="btnWingetViewToggle" Content="▦" Width="28" Height="22" Margin="0,0,4,0"
+                          Padding="0" FontSize="11" FontWeight="Bold" ToolTip="Switch to grid view"
+                          Background="Transparent" Foreground="{DynamicResource TextSecondary}"
+                          BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" Cursor="Hand"
+                          VerticalAlignment="Center"/>
+                </StackPanel>
               </Grid>
 
-              <!-- Row 2: Subtle Status & Progress Line -->
-              <StackPanel Grid.Row="2" Margin="2,2,2,8">
-                <ProgressBar x:Name="progWinget" Style="{StaticResource ThinProg}" Value="0" Maximum="100"
-                             Height="3" HorizontalAlignment="Stretch" Margin="0,0,0,4" Visibility="Collapsed"/>
-                <TextBlock x:Name="lblWingetStatus" Text=""
-                           Foreground="{DynamicResource TextSecondary}" FontSize="10"
-                           TextTrimming="CharacterEllipsis"/>
-              </StackPanel>
-
-              <!-- Row 3: Rounded Card DataGrid + Loading & Empty Overlays -->
-              <Border Grid.Row="3" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1"
+              <!-- Row 2: DataGrid + Loading & Empty Overlays -->
+              <Border Grid.Row="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1"
                       CornerRadius="10">
               <Grid x:Name="clipGridWinget">
               <DataGrid x:Name="lvWinget" Style="{StaticResource PkgGrid}"
@@ -5588,7 +10221,7 @@ public class WingetItem : INotifyPropertyChanged {
                   </Style>
                 </DataGrid.RowStyle>
                 <DataGrid.Columns>
-                  <DataGridTemplateColumn Width="30" MinWidth="30" CanUserResize="False" CanUserSort="False">
+                  <DataGridTemplateColumn Width="36" MinWidth="36" CanUserResize="False" CanUserSort="False">
                     <DataGridTemplateColumn.HeaderStyle>
                       <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
                         <Setter Property="HorizontalContentAlignment" Value="Center"/>
@@ -5606,7 +10239,7 @@ public class WingetItem : INotifyPropertyChanged {
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTemplateColumn Width="26" MinWidth="26" CanUserResize="False" CanUserSort="False" IsReadOnly="True">
+                  <DataGridTemplateColumn Width="30" MinWidth="30" CanUserResize="False" CanUserSort="False" IsReadOnly="True">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
                         <Grid Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
@@ -5618,6 +10251,9 @@ public class WingetItem : INotifyPropertyChanged {
                                   <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
                                     <Setter Property="Visibility" Value="Visible"/>
                                   </DataTrigger>
+                                  <DataTrigger Binding="{Binding IconLoading}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                  </DataTrigger>
                                 </Style.Triggers>
                               </Style>
                             </Border.Style>
@@ -5625,24 +10261,45 @@ public class WingetItem : INotifyPropertyChanged {
                                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
                           </Border>
                           <Image Source="{Binding Icon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                          <Border CornerRadius="5" Background="{DynamicResource MenuHover}"
+                                  Visibility="{Binding IconLoadingVisibility}">
+                            <Grid Width="14" Height="14">
+                              <Path Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                    Data="M 7,1.5 A 5.5,5.5 0 0 1 12.5,7" RenderTransformOrigin="0.5,0.5">
+                                <Path.RenderTransform>
+                                  <RotateTransform x:Name="rtIconSpinGrid" Angle="0"/>
+                                </Path.RenderTransform>
+                                <Path.Triggers>
+                                  <EventTrigger RoutedEvent="Path.Loaded">
+                                    <BeginStoryboard>
+                                      <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="rtIconSpinGrid"
+                                                         Storyboard.TargetProperty="Angle" From="0" To="360" Duration="0:0:0.9"/>
+                                      </Storyboard>
+                                    </BeginStoryboard>
+                                  </EventTrigger>
+                                </Path.Triggers>
+                              </Path>
+                            </Grid>
+                          </Border>
                         </Grid>
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTextColumn Header="Application" Binding="{Binding Name}" Width="1.4*" MinWidth="105" IsReadOnly="True">
+                  <DataGridTextColumn Header="Application" Binding="{Binding Name}" Width="1.8*" MinWidth="125" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="7,4"/>
                         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="VerticalAlignment" Value="Center"/>
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTextColumn Header="Id" Binding="{Binding Id}" Width="1.0*" MinWidth="78" IsReadOnly="True">
+                  <DataGridTextColumn Header="Id" Binding="{Binding Id}" Width="1.2*" MinWidth="95" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="7,4"/>
                         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="FontFamily" Value="Consolas"/>
@@ -5651,20 +10308,20 @@ public class WingetItem : INotifyPropertyChanged {
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTextColumn Header="Installed Version" Binding="{Binding InstalledVersion}" Width="72" MinWidth="62" IsReadOnly="True">
+                  <DataGridTextColumn Header="Installed Version" Binding="{Binding InstalledVersion}" Width="96" MinWidth="78" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
-                        <Setter Property="Padding" Value="6,4"/>
+                        <Setter Property="Padding" Value="7,4"/>
                         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
                         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
                         <Setter Property="VerticalAlignment" Value="Center"/>
                       </Style>
                     </DataGridTextColumn.ElementStyle>
                   </DataGridTextColumn>
-                  <DataGridTemplateColumn Header="Available" Width="72" MinWidth="62" IsReadOnly="True" SortMemberPath="AvailableVersion">
+                  <DataGridTemplateColumn Header="Available" Width="92" MinWidth="74" IsReadOnly="True" SortMemberPath="AvailableVersion">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="7,0">
                           <TextBlock Text="{Binding StatusText}" Visibility="{Binding SpinnerVisibility}"
                                      FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource AccentBrush}"
                                      VerticalAlignment="Center" Margin="0,0,4,0"/>
@@ -5688,10 +10345,10 @@ public class WingetItem : INotifyPropertyChanged {
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTemplateColumn Header="Status" Width="96" MinWidth="84" IsReadOnly="True" SortMemberPath="RowStatus">
+                  <DataGridTemplateColumn Header="Status" Width="118" MinWidth="95" IsReadOnly="True" SortMemberPath="RowStatus">
                     <DataGridTemplateColumn.CellTemplate>
                       <DataTemplate>
-                        <Border CornerRadius="10" Padding="7,2" Margin="4,3"
+                        <Border CornerRadius="10" Padding="8,2" Margin="6,3"
                                 Background="{Binding RowStatusBg}"
                                 Visibility="{Binding RowStatusVisibility}"
                                 HorizontalAlignment="Left" VerticalAlignment="Center">
@@ -5701,7 +10358,7 @@ public class WingetItem : INotifyPropertyChanged {
                       </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                   </DataGridTemplateColumn>
-                  <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="50" MinWidth="44" IsReadOnly="True">
+                  <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="62" MinWidth="54" IsReadOnly="True">
                     <DataGridTextColumn.ElementStyle>
                       <Style TargetType="TextBlock">
                         <Setter Property="Padding" Value="7,4"/>
@@ -5714,12 +10371,92 @@ public class WingetItem : INotifyPropertyChanged {
                 </DataGrid.Columns>
               </DataGrid>
 
+              <!-- Kart/ızgara görünümü (liste ile geçiş yapılabilir) -->
+              <ScrollViewer x:Name="svCardsWinget" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <ItemsControl x:Name="cardsWinget" Margin="8">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border Margin="4" Padding="10,9" Cursor="Hand" Width="{DynamicResource CardCellW}"
+                              Background="{DynamicResource ListBrush}" BorderBrush="{DynamicResource BorderColor}"
+                              BorderThickness="1" CornerRadius="8" Tag="{Binding}">
+                        <Grid>
+                          <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                          </Grid.RowDefinitions>
+                          <DockPanel Grid.Row="0" Margin="0,0,0,5">
+                            <CheckBox DockPanel.Dock="Right" VerticalAlignment="Top"
+                                      IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                            <Grid Width="36" Height="36" Margin="0,0,9,0" VerticalAlignment="Top" DockPanel.Dock="Left">
+                              <Border CornerRadius="8" Background="{DynamicResource MenuHover}">
+                                <Border.Style>
+                                  <Style TargetType="Border">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                      <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                      </DataTrigger>
+                                      <DataTrigger Binding="{Binding IconLoading}" Value="True">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                      </DataTrigger>
+                                    </Style.Triggers>
+                                  </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding Initial}" FontSize="13" FontWeight="Bold"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                              </Border>
+                              <Image Source="{Binding Icon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                              <TextBlock Text="…" FontSize="15" FontWeight="Bold"
+                                         Foreground="{DynamicResource AccentBrush}"
+                                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                                         Visibility="{Binding IconLoadingVisibility}"/>
+                            </Grid>
+                            <TextBlock Text="{Binding Name}" FontSize="11" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextPrimary}" TextWrapping="Wrap"
+                                       VerticalAlignment="Center" ToolTip="{Binding Name}"/>
+                          </DockPanel>
+                          <StackPanel Grid.Row="1" Margin="0,0,0,6">
+                            <TextBlock FontSize="9.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap">
+                              <Run Text="ID: "/><Run Text="{Binding Id}"/>
+                            </TextBlock>
+                            <TextBlock FontSize="9.5" Foreground="{DynamicResource TextSecondary}" Margin="0,1,0,0" TextWrapping="Wrap">
+                              <Run Text="{Binding InstalledVersion, StringFormat='{}{0}'}"/>
+                              <Run Text=" → "/>
+                              <Run Text="{Binding AvailableVersion, StringFormat='{}{0}'}"/>
+                            </TextBlock>
+                            <TextBlock FontSize="9" Foreground="{DynamicResource TextSecondary}" Margin="0,1,0,0" TextWrapping="Wrap">
+                              <Run Text="{Binding Source, StringFormat='{}{0}'}"/>
+                            </TextBlock>
+                          </StackPanel>
+                          <DockPanel Grid.Row="2">
+                            <TextBlock Text="…" FontSize="13" FontWeight="Bold"
+                                       Foreground="{DynamicResource AccentBrush}"
+                                       HorizontalAlignment="Left" VerticalAlignment="Center"
+                                       Visibility="{Binding SpinnerVisibility}"/>
+                            <Border Background="{Binding RowStatusBgBrush}" CornerRadius="8" Padding="8,2"
+                                    HorizontalAlignment="Left" Visibility="{Binding RowStatusVisibility}">
+                              <TextBlock Text="{Binding RowStatus}" Foreground="{Binding RowStatusFgBrush}"
+                                         FontSize="9" FontWeight="SemiBold"/>
+                            </Border>
+                          </DockPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+
               <!-- Loading Overlay -->
               <Border x:Name="pnlWingetLoading" Visibility="Collapsed"
                       Background="{DynamicResource ListBrush}"
                       HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Orientation="Vertical">
-                  <Grid Width="42" Height="42" HorizontalAlignment="Center" Margin="0,0,0,12">
+                  <Grid x:Name="animWingetSpinner" Width="42" Height="42" HorizontalAlignment="Center" Margin="0,0,0,12">
                     <Ellipse Width="42" Height="42" Stroke="{DynamicResource BorderColor}" StrokeThickness="3.5" Opacity="0.35"/>
                     <Path x:Name="pathWingetSpinner" Stroke="{DynamicResource AccentBrush}" StrokeThickness="3.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                           Data="M 21,3 A 18,18 0 0 1 38.5,24"
@@ -5740,13 +10477,15 @@ public class WingetItem : INotifyPropertyChanged {
                       </Path.Triggers>
                     </Path>
                   </Grid>
+                  <ProgressBar x:Name="animWingetProgress" Width="150" Height="4" IsIndeterminate="True"
+                               Style="{StaticResource ThinProg}" Margin="0,0,0,12" Visibility="Collapsed"/>
                   <TextBlock x:Name="lblWingetLoading" Text="Running winget list..."
                              Foreground="{DynamicResource TextPrimary}" FontSize="12" FontWeight="SemiBold"
                              HorizontalAlignment="Center" Margin="0,0,0,4"/>
                   <TextBlock x:Name="lblWingetLoadingSub" Text="Scanning installed packages — this may take a few seconds"
                              Foreground="{DynamicResource TextSecondary}" FontSize="10"
                              HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="340" TextWrapping="Wrap"/>
-                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0">
+                  <StackPanel x:Name="animWingetDots" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0" Visibility="Collapsed">
                     <Ellipse Width="5" Height="5" Margin="3,0" Fill="{DynamicResource AccentBrush}">
                       <Ellipse.Triggers>
                         <EventTrigger RoutedEvent="Ellipse.Loaded">
@@ -5790,7 +10529,7 @@ public class WingetItem : INotifyPropertyChanged {
                 <TextBlock x:Name="lblWingetEmpty"
                            Text="No Winget packages match the current filter."
                            Foreground="{DynamicResource TextSecondary}"
-                           FontSize="11" Opacity="0.7"
+                           FontSize="11" Opacity="0.88"
                            HorizontalAlignment="Center" TextAlignment="Center"
                            TextWrapping="Wrap" MaxWidth="360"/>
                 <Button x:Name="btnWingetGoSettings"
@@ -5921,7 +10660,7 @@ public class WingetItem : INotifyPropertyChanged {
                   <TextBlock x:Name="lblHistoryEmpty"
                              Text="No history yet. Installed or downloaded packages will appear here."
                              Foreground="{DynamicResource TextSecondary}"
-                             FontSize="11" Opacity="0.6"
+                             FontSize="11" Opacity="0.88"
                              HorizontalAlignment="Center" VerticalAlignment="Center"
                              TextWrapping="Wrap" TextAlignment="Center"
                              MaxWidth="380" Margin="24,0" IsHitTestVisible="False" Visibility="Collapsed"/>
@@ -5942,6 +10681,7 @@ public class WingetItem : INotifyPropertyChanged {
             <Border x:Name="bottomBarBorder" Grid.Row="5" Margin="14,8,14,12" Height="38" Padding="12,0,5,0"
                     CornerRadius="19" Background="{DynamicResource CapsuleBg}"
                     BorderBrush="{DynamicResource CapsuleBorder}" BorderThickness="1">
+              <Grid>
               <Grid x:Name="bottomBar">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="Auto"/>
@@ -6003,6 +10743,55 @@ public class WingetItem : INotifyPropertyChanged {
                         Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}"
                         Visibility="Collapsed" ToolTip="Cancel the current operation"/>
               </Grid>
+              <!-- Installed sekmesi alt bar sayfası: durum + ilerleme + aksiyonlar -->
+              <Grid x:Name="bbInstalledPage" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="lblInstFetchStatus" Grid.Column="0" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextSecondary}" FontSize="10"
+                           TextTrimming="CharacterEllipsis" Margin="0,0,12,0" MaxWidth="220"/>
+                <ProgressBar x:Name="progInstalledTab" Grid.Column="1" Style="{StaticResource ThinProg}"
+                             Height="3" Value="0" Maximum="100" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                  <Button x:Name="btnUpdateSelected" Content="Update Selected"
+                          Style="{StaticResource CapsuleAccentBtn}" IsEnabled="False" Height="26" Padding="12,0"
+                          FontSize="10" Margin="0,0,6,0"
+                          ToolTip="Update checked apps that have a newer Store version"/>
+                  <Button x:Name="btnUninstallSelected" Content="Uninstall Selected"
+                          Style="{StaticResource SubtlePillBtn}" IsEnabled="False" Height="26" Padding="10,0"
+                          FontSize="10"
+                          Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}"
+                          ToolTip="Uninstall checked apps from this PC"/>
+                </StackPanel>
+              </Grid>
+              <!-- Winget sekmesi alt bar sayfası: durum + ilerleme + aksiyonlar -->
+              <Grid x:Name="bbWingetPage" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="lblWingetStatus" Grid.Column="0" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextSecondary}" FontSize="10"
+                           TextTrimming="CharacterEllipsis" Margin="0,0,12,0" MaxWidth="220"/>
+                <ProgressBar x:Name="progWinget" Grid.Column="1" Style="{StaticResource ThinProg}"
+                             Height="3" Value="0" Maximum="100" VerticalAlignment="Center"/>
+                <Grid Grid.Column="2" VerticalAlignment="Center" Margin="14,0,0,0">
+                  <Button x:Name="btnWingetUpgrade" Content="⬆ Upgrade All"
+                          Style="{StaticResource CapsuleAccentBtn}" Height="26" MinWidth="112" Padding="14,0" IsEnabled="False"
+                          ToolTip="Upgrade all packages that have an available update"/>
+                  <Button x:Name="btnWingetCancel" Content="✕ Cancel"
+                          Style="{StaticResource SubtlePillBtn}" Height="26" MinWidth="88" Padding="12,0"
+                          FontWeight="SemiBold"
+                          Foreground="{DynamicResource DangerFg}" BorderBrush="{DynamicResource DangerFg}"
+                          Visibility="Collapsed"
+                          ToolTip="Cancel active Winget operation"/>
+                </Grid>
+              </Grid>
+              </Grid>
             </Border>
 
           </Grid>
@@ -6034,6 +10823,38 @@ try {
 } catch {
 }
 
+# ── Yakalanmayan hataları günlük dosyasına yaz / Log unhandled exceptions ──
+try {
+    $script:_CrashLogPath = Join-Path $env:LOCALAPPDATA 'StoreAppManager\crash.log'
+    $script:_WriteCrashLog = {
+        param($ex)
+        try {
+            $d = Split-Path $script:_CrashLogPath
+            if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+            $msg = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $($ex.GetType().FullName): $($ex.Message)`n$($ex.StackTrace)`n"
+            foreach ($er in @($error | Select-Object -First 3)) {
+                try {
+                    if ($er.InvocationInfo) {
+                        $msg += "  at $($er.InvocationInfo.ScriptName):$($er.InvocationInfo.ScriptLineNumber)  $($er.InvocationInfo.Line.Trim())`n"
+                        $msg += "  $($er.ScriptStackTrace)`n"
+                    }
+                } catch {}
+            }
+            $msg += "`n"
+            [System.IO.File]::AppendAllText($script:_CrashLogPath, $msg, [System.Text.Encoding]::UTF8)
+        } catch {}
+    }
+    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.add_UnhandledException({
+        param($s, $e)
+        & $script:_WriteCrashLog $e.Exception
+        $e.Handled = $false
+    })
+    [System.AppDomain]::Current.add_UnhandledException({
+        param($s, $e)
+        if ($e.Exception) { & $script:_WriteCrashLog $e.Exception }
+    })
+} catch {}
+
 # ── İsimlendirilmiş Kontrolleri Bul ve Bağla / Find & Auto-Bind Named Controls ────
 $script:Controls = @{}
 $xaml.SelectNodes("//*[@*[local-name()='Name']]") | ForEach-Object {
@@ -6049,7 +10870,7 @@ $named = @(
     'NavList',
     'navItemFetch','navItemInstalled','navItemWinget','navItemDownloads','navItemHistory','navItemSettings',
     'navFetch','navInstalled','navWinget','navDownloads','navSettings','navHistory',
-    'bdNavInstalledBadge','lblNavInstalledBadge','bdNavWingetBadge','lblNavWingetBadge',
+    'bdNavFetchBadge','lblNavFetchBadge','bdNavInstalledBadge','lblNavInstalledBadge','bdNavWingetBadge','lblNavWingetBadge',
     'colSidebar','mainContentSurface','bdSubPages',
     'brandHeader','lblBrandTitle','pageHeader','lblPageTitle','lblPageSub','lblUrl',
     'lblFieldPackage','lblFieldArch','lblFieldRing',
@@ -6057,8 +10878,9 @@ $named = @(
     'searchCapsuleBorder','cmbPackage','btnClearCapsule','cmbArch','cmbRing','txtUrl','btnFetch','lblFetchHint',
     'fetchToolbar','installedToolbar','inputCard',
     'btnSelectAll','btnDeselectAll','btnDownloadAll','btnRetryFailed','btnBrowse','btnReset',
+    'btnFetchSelectAll','btnFetchDeselectAll',
     'txtFetchFilter','chkFetchHideOlder',
-    'pnlFetch','ctxFetchMenu','svFetchResults','icFetchMain','pnlFetchDeps','lblDepsTitle','lblDepsMeta','btnToggleDeps','icFetchDeps',
+    'pnlFetch','ctxFetchMenu','svFetchResults','bdFetchPaidWarn','lblFetchPaidTitle','lblFetchPaidMsg','btnFetchPaidOpenStore','icFetchMain','pnlFetchDeps','lblDepsTitle','lblDepsMeta','btnToggleDeps','icFetchDeps',
     'pnlFetchOlder','btnToggleOlder','pathOlderChevron','rtOlderChevron','lblOlderSummary','lblOlderAction','icFetchOlder',
     'lvPackages','lblFetchEmpty','chkAll',
     'ctxCopyName','ctxCopyVersion','ctxCopyUrl','ctxCopyStoreId',
@@ -6066,13 +10888,15 @@ $named = @(
     'installedCard','txtInstalledSearch','btnInstClearSearch','cmbInstalledRing',
     'chkInstalledAll','chkShowSystemApps','chkInstUpdatesOnly','lblInstallLabel','radAllUsers','radCurrentUser',
     'progInstalledTab','lblInstalledCount','lblInstFetchStatus',
-    'btnUpdateSelected','btnUninstallSelected','btnInstMore','ctxInstMore',
+    'btnUpdateSelected','btnUninstallSelected','btnInstMore','ctxInstMore','btnInstViewToggle',
+    'svCardsInstalled','cardsInstalled',
     'ctxInstExportList','ctxInstSelectUpdatable','ctxInstCopyPfns','ctxInstRestoreHidden',
     'btnRescan','btnInstCancel',
     'pnlInstalled','lvInstalled','lblInstalledEmpty',
+    'pnlInstalledLoading','animInstSpinner','animInstDots','animInstProgress','lblInstLoading','lblInstLoadingSub',
     'ctxInstUpdateOne','ctxInstUninstall','ctxInstCopyPfn','ctxInstCopyName','ctxInstCopyVer','ctxInstCopyStoreVer',
     'ctxInstOpenStore','ctxInstOpenFolder','ctxInstToggleCheck','ctxInstHideApp',
-    'pnlDownloads','btnDlRefresh','btnDlOpenFolder','btnDlCleanPart',
+    'pnlDownloads','btnDlRefresh','btnDlOpenFolder','btnDlCleanPart','btnDlClear',
     'lblDlOverall','lblDlPercent','progDownload','lblDlSpeedHdr','lblDlSpeed','lblDlEtaHdr','lblDlEta','lblDlQueuedHdr','lblDlQueued',
     'dlCards','lblDlEmpty','lblInstallerLog','btnLogCopy','btnLogClear','txtLog',
     'pnlSettings','cmbSettingsLang','lblDlFolder','btnChangeDlFolder','btnSettingsOpenDlFolder',
@@ -6082,21 +10906,27 @@ $named = @(
     'lblSetLang','lblSetLangSub','lblSetTheme','lblSetThemeSub','lblSetWave','lblSetWaveSub',
     'lblSetFont','lblSetFontSub','cmbSettingsFont','lblSetFontSize','lblSetFontSizeSub','cmbSettingsFontSize',
     'lblSetTextTone','lblSetTextToneSub','cmbSettingsTextTone',
+    'lblSetAnim','lblSetAnimSub','cmbSettingsAnim',
+    'lblSetView','lblSetViewSub','cmbSettingsView',
     'lblSetDlFolder','lblSetArch','lblSetArchSub','lblSetRing','lblSetRingSub',
-    'lblSetRuntimeHdr','lblSetTargetOS',
+    'lblSetRuntimeHdr','lblSetTargetOS','lblAppVersion',
+    'lblUpdateHdr','lblUpdateStatus','btnCheckUpdate','btnApplyUpdate',
+    'lblSetUpdateChecks','lblSetUpdateChecksSub','chkUpdateChecks',
     'lblSetForceReinstall','lblSetForceReinstallSub','chkForceReinstall',
     'lblSetDeleteAfterInstall','lblSetDeleteAfterInstallSub','chkDeleteAfterInstall',
     'lblSetAutoInstall','lblSetAutoInstallSub','chkAutoInstallAfterDownload',
     'lblSetShowInstallPopup','lblSetShowInstallPopupSub','chkShowInstallResultPopup',
     'lblSetWingetHdr','lblSetWingetUpdate','lblSetWingetUpdateSub','lblSetWingetVersion',
-    'btnUpdateWinget','btnCheckWingetVersion','lblWingetVersionVal','lblWingetUpdateStatus','progWingetUpdate',
+    'btnUpdateWinget','btnCheckWingetVersion','btnRepairWinget','chkAutoRepairWinget','lblSetWingetRepair','lblSetWingetRepairSub','lblSetWingetAutoRepair','lblSetWingetAutoRepairSub','lblWingetVersionVal','lblWingetUpdateStatus','progWingetUpdate',
     'pnlWinget','txtWingetQuery','btnWingetClearSearch','cmbWingetSource','btnWingetRefresh',
     'btnWingetMore','ctxWingetMore','ctxWingetSelectUpdatable','ctxWingetExport','ctxWingetRestoreHidden',
     'btnWingetUpgrade','btnWingetCancel','chkWingetShowUpdates','chkWingetAllUsers',
     'lblWingetCount','progWinget','lblWingetStatus','lvWinget','chkWingetHeader',
+    'btnWingetViewToggle','svCardsWinget','cardsWinget','chkWingetSelAll',
     'ctxWingetUpgradeOne','ctxWingetUninstall','ctxWingetInfo',
     'ctxWingetCopyId','ctxWingetCopyName','ctxWingetCopyVer','ctxWingetCopyCmd','ctxWingetHide',
     'pnlWingetLoading','lblWingetLoading','lblWingetLoadingSub','pnlWingetEmpty','lblWingetEmpty','btnWingetGoSettings',
+    'animWingetSpinner','animWingetDots','animWingetProgress',,
     'pnlHistory','txtHistorySearch','cmbHistoryFilter','btnHistoryExport','btnHistoryClear',
     'lvHistory','lblHistoryEmpty','ctxHistCopyName','ctxHistCopyDetails','ctxHistFetchAgain','ctxHistRemove',
     'outerWindowBorder','txtTitleBar','btnMinimize','btnMaximize','btnClose',
@@ -6436,7 +11266,12 @@ function Show-CustomMessageBox {
         if ($svDetails) { $svDetails.Visibility = 'Visible' }
     }
 
-    $bdTitle.Add_MouseLeftButtonDown({ param($s,$e) if ($e.ChangedButton -eq 'Left') { try { $dlg.DragMove() } catch {} } }.GetNewClosure())
+    # DragMove, uzerindeki butonun Click olayini yutmasin diye kapatma butonu uzerindeki tiklamalari atla
+    $bdTitle.Add_MouseLeftButtonDown({ param($s,$e)
+        if ($e.ChangedButton -eq 'Left' -and -not ($btnDlgClose -and $btnDlgClose.IsMouseOver)) {
+            try { $dlg.DragMove() } catch {}
+        }
+    }.GetNewClosure())
 
     $defaultCancelVal = switch ($Buttons) {
         'OK'    { 'OK' }
@@ -6551,6 +11386,7 @@ try {
     $_pv = [System.Windows.Data.CollectionViewSource]::GetDefaultView($script:Packages)
     [void]$_pv.GroupDescriptions.Add((New-Object System.Windows.Data.PropertyGroupDescription 'GroupTitle'))
     $_pv.SortDescriptions.Add((New-Object System.ComponentModel.SortDescription 'GroupOrder', ([System.ComponentModel.ListSortDirection]::Ascending)))
+    $_pv.SortDescriptions.Add((New-Object System.ComponentModel.SortDescription 'SortOrder', ([System.ComponentModel.ListSortDirection]::Ascending)))
 } catch {}
 $script:LastFetchedAllResults = @()
 $script:ForceDownloadItems    = $null
@@ -6563,11 +11399,7 @@ function Format-CompactSize {
     param([long]$Bytes)
     $abs = [Math]::Abs($Bytes)
     if ($abs -le 0) { return '-' }
-    $ci = if ($script:Lang -eq 'TR') {
-        [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
-    } else {
-        [System.Globalization.CultureInfo]::InvariantCulture
-    }
+    $ci = Get-LangCulture
     if ($abs -ge 1GB) { return ($abs / 1GB).ToString('0.##', $ci) + ' GB' }
     if ($abs -ge 1MB) { return ($abs / 1MB).ToString('0.#', $ci)  + ' MB' }
     if ($abs -ge 1KB) { return ($abs / 1KB).ToString('0', $ci)    + ' KB' }
@@ -6666,6 +11498,70 @@ function Get-FriendlyPackageTitle {
     return $clean
 }
 
+$script:DepBadgeCache = @{}
+function Get-DependencyBadgeIcon {
+    param([string]$PackageName)
+    $nm = [string]$PackageName
+    $kind = 'Generic'
+    if     ($nm -match '(?i)PlayReadyClient')                     { $kind = 'PlayReady' }
+    elseif ($nm -match '(?i)VCLibs')                              { $kind = 'VCLibs' }
+    elseif ($nm -match '(?i)NET\.(?:Native|CoreRuntime)')         { $kind = 'DotNet' }
+    elseif ($nm -match '(?i)UI\.Xaml')                            { $kind = 'UIXaml' }
+    elseif ($nm -match '(?i)Win(?:dows)?AppRuntime')              { $kind = 'WinAppRuntime' }
+    elseif ($nm -match '(?i)WinJS')                               { $kind = 'WinJS' }
+    elseif ($nm -match '(?i)DirectXRuntime')                      { $kind = 'DirectX' }
+    elseif ($nm -match '(?i)Services\.Store|Advertising\.Xaml')   { $kind = 'StoreSvc' }
+
+    if ($script:DepBadgeCache.ContainsKey($kind)) { return $script:DepBadgeCache[$kind] }
+
+    try {
+        $spec = switch ($kind) {
+            'PlayReady'     { @{ C1='#E74856'; C2='#B11A3D'; Path='M 9.6,7.0 L 17.6,12.0 L 9.6,17.0 Z' } }
+            'VCLibs'        { @{ C1='#0078D4'; C2='#004578'; Text='C++'; FontSize=8.5 } }
+            'DotNet'        { @{ C1='#7B3FE4'; C2='#4A1D96'; Text='.NET'; FontSize=7.5 } }
+            'UIXaml'        { @{ C1='#0EA5E9'; C2='#0369A1'; Text='UI'; FontSize=9.5 } }
+            'WinAppRuntime' { @{ C1='#38BDF8'; C2='#0284C7'; Path='M 6.5,6.5 H 11.2 V 11.2 H 6.5 Z M 12.8,6.5 H 17.5 V 11.2 H 12.8 Z M 6.5,12.8 H 11.2 V 17.5 H 6.5 Z M 12.8,12.8 H 17.5 V 17.5 H 12.8 Z' } }
+            'WinJS'         { @{ C1='#D97706'; C2='#92400E'; Text='JS'; FontSize=9.5 } }
+            'DirectX'       { @{ C1='#16A34A'; C2='#14532D'; Text='DX'; FontSize=9.5 } }
+            'StoreSvc'      { @{ C1='#00A4EF'; C2='#006CBE'; Path='M 9.2,8.0 C 9.2,6.2 10.4,5.0 12.0,5.0 C 13.6,5.0 14.8,6.2 14.8,8.0 H 17.2 L 18.0,18.2 H 6.0 L 6.8,8.0 Z M 10.4,8.0 H 13.6 C 13.6,6.9 12.9,6.2 12.0,6.2 C 11.1,6.2 10.4,6.9 10.4,8.0 Z' } }
+            default         { @{ C1='#52525B'; C2='#27272A'; Path='M 12.0,5.2 L 18.0,8.6 L 18.0,15.4 L 12.0,18.8 L 6.0,15.4 L 6.0,8.6 Z M 6.4,8.9 L 12.0,12.1 L 17.6,8.9 M 12.0,12.1 L 12.0,18.4' ; StrokeOnly=$true } }
+        }
+
+        $dg = New-Object System.Windows.Media.DrawingGroup
+        $col1 = [System.Windows.Media.ColorConverter]::ConvertFromString($spec.C1)
+        $col2 = [System.Windows.Media.ColorConverter]::ConvertFromString($spec.C2)
+        $bgBrush = New-Object System.Windows.Media.LinearGradientBrush($col1, $col2, 45)
+        $bgRect = New-Object System.Windows.Media.RectangleGeometry((New-Object System.Windows.Rect(0, 0, 24, 24)), 6, 6)
+        $dg.Children.Add((New-Object System.Windows.Media.GeometryDrawing($bgBrush, $null, $bgRect)))
+
+        $hiPen = New-Object System.Windows.Media.Pen((New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromArgb(45, 255, 255, 255))), 0.8)
+        $hiRect = New-Object System.Windows.Media.RectangleGeometry((New-Object System.Windows.Rect(0.4, 0.4, 23.2, 23.2)), 5.6, 5.6)
+        $dg.Children.Add((New-Object System.Windows.Media.GeometryDrawing($null, $hiPen, $hiRect)))
+
+        if ($spec.ContainsKey('Text')) {
+            $tf = New-Object System.Windows.Media.Typeface((New-Object System.Windows.Media.FontFamily('Segoe UI')), [System.Windows.FontStyles]::Normal, [System.Windows.FontWeights]::Bold, [System.Windows.FontStretches]::Normal)
+            $ft = New-Object System.Windows.Media.FormattedText($spec.Text, [System.Globalization.CultureInfo]::InvariantCulture, [System.Windows.FlowDirection]::LeftToRight, $tf, [double]$spec.FontSize, [System.Windows.Media.Brushes]::White)
+            $pt = New-Object System.Windows.Point(((24.0 - $ft.Width) / 2.0), ((24.0 - $ft.Height) / 2.0))
+            $textGeo = $ft.BuildGeometry($pt)
+            $dg.Children.Add((New-Object System.Windows.Media.GeometryDrawing([System.Windows.Media.Brushes]::White, $null, $textGeo)))
+        } else {
+            $pGeo = [System.Windows.Media.Geometry]::Parse($spec.Path)
+            if ($spec.StrokeOnly) {
+                $pen = New-Object System.Windows.Media.Pen([System.Windows.Media.Brushes]::White, 1.4)
+                $pen.StartLineCap = 'Round'; $pen.EndLineCap = 'Round'; $pen.LineJoin = 'Round'
+                $dg.Children.Add((New-Object System.Windows.Media.GeometryDrawing($null, $pen, $pGeo)))
+            } else {
+                $dg.Children.Add((New-Object System.Windows.Media.GeometryDrawing([System.Windows.Media.Brushes]::White, $null, $pGeo)))
+            }
+        }
+
+        $di = New-Object System.Windows.Media.DrawingImage($dg)
+        if ($di.CanFreeze) { $di.Freeze() }
+        $script:DepBadgeCache[$kind] = $di
+        return $di
+    } catch { return $null }
+}
+
 function Initialize-PackageCardMeta {
     param($Item)
     if (-not $Item) { return }
@@ -6682,6 +11578,9 @@ function Initialize-PackageCardMeta {
     $Item.ShortName = ($baseName -replace '^(?i)Microsoft\.', '')
     if ($Item.Category -eq 'dep') {
         $Item.DisplayName = $Item.ShortName
+        if (-not $Item.Icon -and (Get-Command Get-DependencyBadgeIcon -ErrorAction SilentlyContinue)) {
+            $Item.Icon = Get-DependencyBadgeIcon ([string]$Item.FileName)
+        }
     } else {
         $Item.DisplayName = Get-FriendlyPackageTitle -BaseName $baseName -StoreId ([string]$Item.StoreId)
     }
@@ -6773,6 +11672,621 @@ function Sync-FetchCardGroups {
         $btnClearCapsule.Visibility = if ($hasTxt -or $vis.Count -gt 0) { 'Visible' } else { 'Collapsed' }
     }
     Update-FetchSummaries
+}
+
+$script:CurrentPaidAppInfo      = $null
+$script:CurrentPaidChecked      = $false
+$script:CurrentPaidConfirmed    = $false
+$script:_suppressPaidPromptOnce = $false
+$script:_checkingPaidNow        = $false
+$script:_paidCheckEpoch         = 0
+
+# Self-contained paid Microsoft Store license lookup (shared by fetchJob and on-demand Download check)
+$script:StorePaidCheckScript = {
+    param([string]$fetchUrl, [string]$qType, [string]$qVal, [string]$mainFileName, [string]$uiLang)
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction SilentlyContinue
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch {
+        try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch {}
+    }
+
+    $res = [PSCustomObject]@{
+        PaidChecked = $false
+        IsPaid      = $false
+        Price       = 0.0
+        Currency    = ''
+        PriceText   = ''
+        HasTrial    = $false
+        Title       = ''
+        ProductId   = ''
+        Pfn         = ''
+        Market      = ''
+        Source      = ''
+        Diag        = ''
+    }
+
+    function _GetProp($obj, [string]$name) {
+        if ($null -eq $obj) { return $null }
+        if ($obj -is [System.Collections.IDictionary]) {
+            # Dictionary<K,V> (JavaScriptSerializer çıktısı) Contains() metoduna sahip değildir;
+            # Keys taraması Hashtable ve Dictionary için güvenle çalışır.
+            # / Dictionary<K,V> has no public Contains() — Keys scan works for both.
+            foreach ($k in $obj.Keys) {
+                if ([string]$k -ieq $name) { return $obj[$k] }
+            }
+            return $null
+        }
+        $p = $obj.PSObject.Properties[$name]
+        if ($p) { return $p.Value }
+        return $null
+    }
+
+    function _AsList($val) {
+        if ($null -eq $val) { return ,@() }
+        if ($val -is [string] -or $val -is [System.Collections.IDictionary]) { return ,@($val) }
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($x in $val) { if ($null -ne $x) { [void]$arr.Add($x) } }
+        return ,$arr.ToArray()
+    }
+
+    function _ParseJson([string]$text) {
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        try {
+            $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $ser.MaxJsonLength = 33554432
+            return $ser.DeserializeObject($text)
+        } catch {
+            try { return ($text | ConvertFrom-Json) } catch { return $null }
+        }
+    }
+
+    function _ToDouble($val, [ref]$outVal) {
+        $outVal.Value = 0.0
+        if ($null -eq $val) { return $false }
+        try {
+            $outVal.Value = [System.Convert]::ToDouble($val, [System.Globalization.CultureInfo]::InvariantCulture)
+            return $true
+        } catch {
+            return $false
+        }
+    }
+
+    function _HttpGet([string]$url, [int]$timeoutMs = 6000) {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = 'GET'
+        $req.Timeout = $timeoutMs
+        $req.ReadWriteTimeout = $timeoutMs
+        $req.AutomaticDecompression = ([System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate)
+        $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+        $req.Accept = 'application/json'
+        $resp = $null
+        $rdr  = $null
+        try {
+            $resp = $req.GetResponse()
+            $rdr  = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            return $rdr.ReadToEnd()
+        } finally {
+            if ($rdr)  { try { $rdr.Close()  } catch {} }
+            if ($resp) { try { $resp.Close() } catch {} }
+        }
+    }
+
+    function _FormatPrice([double]$amount, [string]$currency, [string]$lang) {
+        $amtFmt = ([math]::Round($amount, 2)).ToString('0.##', [System.Globalization.CultureInfo]::InvariantCulture)
+        if ($amtFmt -match '\.\d$') { $amtFmt += '0' }
+        $cu = if ($currency) { $currency.Trim().ToUpperInvariant() } else { '' }
+        if ($cu -eq 'TRY' -or $lang -eq 'TR') { $amtFmt = $amtFmt.Replace('.', ',') }
+        switch ($cu) {
+            'TRY'   { return ('{0} TL' -f $amtFmt) }
+            'USD'   { return ('${0}' -f $amtFmt) }
+            'EUR'   { return ('€{0}' -f $amtFmt) }
+            'GBP'   { return ('£{0}' -f $amtFmt) }
+            ''      { return $amtFmt }
+            default { return ('{0} {1}' -f $amtFmt, $cu) }
+        }
+    }
+
+    function _IsExpired($cond, [DateTime]$nowUtc) {
+        if ($null -eq $cond) { return $false }
+        $endRaw = _GetProp $cond 'EndDate'
+        if ($null -ne $endRaw) {
+            try {
+                if ($endRaw -is [DateTime]) {
+                    if ($endRaw.Year -lt 9990 -and $endRaw.Year -gt 1970 -and $endRaw.ToUniversalTime() -lt $nowUtc) { return $true }
+                } elseif (-not [string]::IsNullOrWhiteSpace([string]$endRaw)) {
+                    $dtE = [DateTimeOffset]::Parse([string]$endRaw, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                    if ($dtE.Year -lt 9990 -and $dtE -lt $nowUtc) { return $true }
+                }
+            } catch {}
+        }
+        $startRaw = _GetProp $cond 'StartDate'
+        if ($null -ne $startRaw) {
+            try {
+                if ($startRaw -is [DateTime]) {
+                    if ($startRaw.Year -gt 1970 -and $startRaw.Year -lt 9990 -and $startRaw.ToUniversalTime() -gt $nowUtc) { return $true }
+                } elseif (-not [string]::IsNullOrWhiteSpace([string]$startRaw)) {
+                    $dtS = [DateTimeOffset]::Parse([string]$startRaw, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                    if ($dtS.Year -gt 1970 -and $dtS -gt $nowUtc) { return $true }
+                }
+            } catch {}
+        }
+        return $false
+    }
+
+    try {
+        $candidates  = New-Object System.Collections.ArrayList
+        $detectedPid = ''
+        $detectedPfn = ''
+
+        if ($qType -eq 'ProductId' -and $qVal -match '^(?i)(?:9[A-Z0-9]{11}|XP[A-Z0-9]{12}|(?=[A-Z0-9]{12}$)(?=.*\d.*\d)[A-Z0-9]{12})$') {
+            $detectedPid = $qVal.ToUpperInvariant()
+            [void]$candidates.Add(@{ Kind = 'id'; Val = $detectedPid })
+        } elseif ($fetchUrl -match '(?i)/(?:store/)?(?:detail|apps|p|productId)/(?:[^/?#]+/)?(9[A-Z0-9]{11}|XP[A-Z0-9]{12}|(?=[A-Z0-9]{12}(?:[/?#]|$))(?=.*\d.*\d)[A-Z0-9]{12})(?:[/?#]|$)') {
+            $detectedPid = $Matches[1].ToUpperInvariant()
+            [void]$candidates.Add(@{ Kind = 'id'; Val = $detectedPid })
+        }
+        if ($qType -eq 'PackageFamilyName' -and $qVal -match '^[A-Za-z0-9.\-]+_[A-Za-z0-9]{8,}$') {
+            $detectedPfn = $qVal
+            [void]$candidates.Add(@{ Kind = 'pfn'; Val = $detectedPfn })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($mainFileName)) {
+            $fnParts0 = [System.IO.Path]::GetFileNameWithoutExtension($mainFileName) -split '_'
+            if ($fnParts0.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($fnParts0[-1]) -and $fnParts0[-1] -ne '~') {
+                $filePfn = "$($fnParts0[0])_$($fnParts0[-1])"
+                if (-not $detectedPfn) { $detectedPfn = $filePfn }
+                $dup = $false
+                foreach ($c0 in $candidates) { if ($c0.Kind -eq 'pfn' -and $c0.Val -ieq $filePfn) { $dup = $true; break } }
+                if (-not $dup) { [void]$candidates.Add(@{ Kind = 'pfn'; Val = $filePfn }) }
+            }
+        }
+        $res.ProductId = $detectedPid
+        $res.Pfn       = $detectedPfn
+        if ($candidates.Count -eq 0) {
+            $res.Diag = 'no-candidates'
+            return $res
+        }
+
+        $markets = New-Object System.Collections.ArrayList
+        $addMarket = {
+            param([string]$m, [string]$l)
+            foreach ($ex in $markets) { if ($ex.M -ieq $m) { return } }
+            [void]$markets.Add(@{ M = $m.ToUpperInvariant(); L = $l })
+        }
+        try {
+            $reg = [System.Globalization.RegionInfo]::CurrentRegion.TwoLetterISORegionName
+            if ($reg -and $reg.Length -eq 2) {
+                $regU = $reg.ToUpperInvariant()
+                & $addMarket $regU $(if ($regU -eq 'TR') { 'tr-TR' } else { 'en-US' })
+            }
+        } catch {}
+        if ($uiLang -eq 'TR') { & $addMarket 'TR' 'tr-TR' }
+        & $addMarket 'US' 'en-US'
+
+        $nowUtc   = [DateTime]::UtcNow
+        $diagList = New-Object System.Collections.ArrayList
+
+        # 1) Primary source: Microsoft Store DisplayCatalog v7.0
+        foreach ($cand in $candidates) {
+            if ($res.PaidChecked) { break }
+            if ($cand.Kind -eq 'id' -and $cand.Val -match '^(?i)XP') { continue }
+            $escKey = [System.Uri]::EscapeDataString($cand.Val)
+            foreach ($mk in $markets) {
+                try {
+                    $dcUrl = if ($cand.Kind -eq 'pfn') {
+                        "https://displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=PackageFamilyName&value=$escKey&market=$($mk.M)&languages=$($mk.L)&fieldsTemplate=details"
+                    } else {
+                        "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=$escKey&market=$($mk.M)&languages=$($mk.L)&fieldsTemplate=details"
+                    }
+                    $dcBody = _HttpGet $dcUrl 6000
+                    $dcJson = _ParseJson $dcBody
+                    $prods  = _AsList (_GetProp $dcJson 'Products')
+                    if ($prods.Count -eq 0) {
+                        [void]$diagList.Add("dc/$($cand.Kind)/$($mk.M):empty")
+                        continue
+                    }
+                    $prod = $prods[0]
+                    $pidFound = [string](_GetProp $prod 'ProductId')
+                    if (-not [string]::IsNullOrWhiteSpace($pidFound) -and -not $detectedPid) {
+                        $detectedPid = $pidFound.Trim().ToUpperInvariant()
+                        $res.ProductId = $detectedPid
+                    }
+                    $dsas = _AsList (_GetProp $prod 'DisplaySkuAvailabilities')
+                    if ($dsas.Count -eq 0) {
+                        [void]$diagList.Add("dc/$($cand.Kind)/$($mk.M):nosku")
+                        continue
+                    }
+
+                    $paidPrimary   = 0.0; $paidPrimaryCur = ''
+                    $paidAny       = 0.0; $paidAnyCur     = ''
+                    $promoMsrp     = 0.0; $promoCur       = ''
+                    $hasFreeUncond = $false
+                    $hasTrial      = $false
+                    $sawPricing    = $false
+
+                    foreach ($dsa in $dsas) {
+                        $sku      = _GetProp $dsa 'Sku'
+                        $skuId    = ([string](_GetProp $sku 'SkuId')).Trim()
+                        $skuType  = ([string](_GetProp $sku 'SkuType')).Trim()
+                        if ($skuType -and $skuType -notmatch '(?i)^(full|trial)$') { continue }
+                        $skuProps = _GetProp $sku 'Properties'
+                        $skuIsTrial = ($skuType -match '(?i)trial') -or ((_GetProp $skuProps 'IsTrial') -eq $true)
+                        if (-not $skuIsTrial) {
+                            $skuLocs = _AsList (_GetProp $sku 'LocalizedProperties')
+                            if ($skuLocs.Count -gt 0) {
+                                $st = [string](_GetProp $skuLocs[0] 'SkuTitle')
+                                if ($st -match '(?i)\btrial\b|\bdeneme\b') { $skuIsTrial = $true }
+                            }
+                        }
+
+                        foreach ($av in (_AsList (_GetProp $dsa 'Availabilities'))) {
+                            $cond = _GetProp $av 'Conditions'
+                            if (_IsExpired $cond $nowUtc) { continue }
+
+                            $cc = _GetProp $cond 'ClientConditions'
+                            $plats = _AsList (_GetProp $cc 'AllowedPlatforms')
+                            if ($plats.Count -gt 0) {
+                                $okPlat = $false
+                                foreach ($pl in $plats) {
+                                    if (([string](_GetProp $pl 'PlatformName')) -match '(?i)Windows\.(Desktop|Universal)') {
+                                        $okPlat = $true; break
+                                    }
+                                }
+                                if (-not $okPlat) { continue }
+                            }
+
+                            $rawActs = _AsList (_GetProp $av 'Actions')
+                            $acts = @()
+                            foreach ($a in $rawActs) { $acts += ([string]$a).Trim().ToUpperInvariant() }
+                            if ($skuIsTrial -or ($acts -contains 'TRIAL')) {
+                                $hasTrial = $true
+                                continue
+                            }
+
+                            # Only Purchase availabilities carry storefront acquisition pricing.
+                            # License-only / Redeem-only entries report ListPrice = 0 even on paid apps.
+                            if (-not ($acts -contains 'PURCHASE')) { continue }
+
+                            $omd = _GetProp $av 'OrderManagementData'
+                            $priceObj = _GetProp $omd 'Price'
+                            if ($null -eq $priceObj) { continue }
+
+                            $lp = 0.0
+                            if (-not (_ToDouble (_GetProp $priceObj 'ListPrice') ([ref]$lp))) { continue }
+                            $msrp = 0.0
+                            [void](_ToDouble (_GetProp $priceObj 'MSRP') ([ref]$msrp))
+                            $cur     = ([string](_GetProp $priceObj 'CurrencyCode')).Trim()
+                            $isPiReq = ((_GetProp $priceObj 'IsPIRequired') -eq $true)
+                            $rems    = _AsList (_GetProp $av 'Remediations')
+                            $hasRem  = ((_GetProp $av 'RemediationRequired') -eq $true) -or ($rems.Count -gt 0)
+                            $licData = _GetProp $av 'LicensingData'
+                            $entKeys = _AsList (_GetProp $licData 'SatisfyingEntitlementKeys')
+                            $hasEnt  = ($entKeys.Count -gt 0)
+                            $sawPricing = $true
+
+                            if ($lp -gt 0.0) {
+                                if ($skuId -eq '0010' -and ($paidPrimary -le 0.0 -or $lp -lt $paidPrimary)) {
+                                    $paidPrimary    = $lp
+                                    $paidPrimaryCur = $cur
+                                }
+                                if ($paidAny -le 0.0 -or $lp -lt $paidAny) {
+                                    $paidAny    = $lp
+                                    $paidAnyCur = $cur
+                                }
+                            } elseif ($msrp -gt 0.0) {
+                                if ($promoMsrp -le 0.0 -or $msrp -lt $promoMsrp) {
+                                    $promoMsrp = $msrp
+                                    $promoCur  = $cur
+                                }
+                            } elseif (-not $hasRem -and -not $hasEnt -and -not $isPiReq) {
+                                $hasFreeUncond = $true
+                            }
+                        }
+                    }
+
+                    if ($sawPricing) {
+                        $finalPrice = 0.0; $finalCur = ''; $isPaid = $false
+                        if ($paidPrimary -gt 0.0) {
+                            $isPaid = $true; $finalPrice = $paidPrimary; $finalCur = $paidPrimaryCur
+                        } elseif ($paidAny -gt 0.0 -and -not $hasFreeUncond) {
+                            $isPaid = $true; $finalPrice = $paidAny; $finalCur = $paidAnyCur
+                        } elseif ($promoMsrp -gt 0.0 -and -not $hasFreeUncond) {
+                            $isPaid = $true; $finalPrice = $promoMsrp; $finalCur = $promoCur
+                        }
+
+                        $prodTitle = ''
+                        $lps = _AsList (_GetProp $prod 'LocalizedProperties')
+                        if ($lps.Count -gt 0) {
+                            $pt = [string](_GetProp $lps[0] 'ProductTitle')
+                            if ($pt) { $prodTitle = $pt.Trim() }
+                        }
+
+                        $res.PaidChecked = $true
+                        $res.IsPaid      = $isPaid
+                        $res.Price       = $finalPrice
+                        $res.Currency    = $finalCur
+                        $res.PriceText   = if ($isPaid) { _FormatPrice $finalPrice $finalCur $uiLang } else { '' }
+                        $res.HasTrial    = $hasTrial
+                        $res.Title       = $prodTitle
+                        $res.ProductId   = if ($pidFound) { $pidFound.Trim().ToUpperInvariant() } else { $detectedPid }
+                        $res.Pfn         = $detectedPfn
+                        $res.Market      = $mk.M
+                        $res.Source      = 'displaycatalog'
+                        $res.Diag        = "ok:p10=$paidPrimary;pa=$paidAny;msrp=$promoMsrp;free=$hasFreeUncond"
+                        break
+                    } else {
+                        [void]$diagList.Add("dc/$($cand.Kind)/$($mk.M):noprice")
+                    }
+                } catch {
+                    [void]$diagList.Add("dc/$($cand.Kind)/$($mk.M):err")
+                }
+            }
+        }
+
+        # 2) Fallback source: apps.microsoft.com storefront product details API
+        if (-not $res.PaidChecked -and -not [string]::IsNullOrWhiteSpace($detectedPid)) {
+            $escId = [System.Uri]::EscapeDataString($detectedPid)
+            foreach ($mk in $markets) {
+                try {
+                    $apiUrl  = "https://apps.microsoft.com/api/products/details?productId=$escId&gl=$($mk.M)&hl=$($mk.L.ToLowerInvariant())"
+                    $apiBody = _HttpGet $apiUrl 6000
+                    $apiJson = _ParseJson $apiBody
+                    if ($null -eq $apiJson) { continue }
+
+                    $sawApi   = $false
+                    $apiPaid  = 0.0
+                    $apiDisp  = ''
+                    $apiTrial = $false
+                    $apiCur   = [string](_GetProp $apiJson 'currencyCode')
+                    $skus     = _AsList (_GetProp $apiJson 'skus')
+                    foreach ($sk in $skus) {
+                        $st = [string](_GetProp $sk 'skuType')
+                        $sn = [string](_GetProp $sk 'title')
+                        if ((_GetProp $sk 'isTrial') -eq $true -or $st -match '(?i)trial' -or $sn -match '(?i)\btrial\b|\bdeneme\b') {
+                            $apiTrial = $true
+                            continue
+                        }
+                        $sp = 0.0
+                        if (_ToDouble (_GetProp $sk 'price') ([ref]$sp)) {
+                            $sawApi = $true
+                            if ($sp -gt 0.0 -and ($apiPaid -le 0.0 -or $sp -lt $apiPaid)) {
+                                $apiPaid = $sp
+                                $apiDisp = ([string](_GetProp $sk 'displayPrice')).Trim()
+                                $sc = [string](_GetProp $sk 'currencyCode')
+                                if ($sc) { $apiCur = $sc }
+                            }
+                        }
+                    }
+                    if (-not $sawApi) {
+                        $tp = 0.0
+                        if (_ToDouble (_GetProp $apiJson 'price') ([ref]$tp)) {
+                            $sawApi = $true
+                            if ($tp -gt 0.0) {
+                                $apiPaid = $tp
+                                $apiDisp = ([string](_GetProp $apiJson 'displayPrice')).Trim()
+                            }
+                        }
+                    }
+                    if ($sawApi) {
+                        $res.PaidChecked = $true
+                        $res.IsPaid      = ($apiPaid -gt 0.0)
+                        $res.Price       = $apiPaid
+                        $res.Currency    = $apiCur
+                        $res.PriceText   = if ($apiPaid -gt 0.0) {
+                            if ($apiDisp -and $apiDisp -notmatch '(?i)^(free|ücretsiz)$') { $apiDisp } else { _FormatPrice $apiPaid $apiCur $uiLang }
+                        } else { '' }
+                        $res.HasTrial    = $apiTrial
+                        $at = [string](_GetProp $apiJson 'title')
+                        if ($at) { $res.Title = $at.Trim() }
+                        $res.ProductId   = $detectedPid
+                        $res.Pfn         = $detectedPfn
+                        $res.Market      = $mk.M
+                        $res.Source      = 'store-api'
+                        $res.Diag        = "ok:price=$apiPaid"
+                        break
+                    } else {
+                        [void]$diagList.Add("api/$($mk.M):noprice")
+                    }
+                } catch {
+                    [void]$diagList.Add("api/$($mk.M):err")
+                }
+            }
+        }
+
+        if (-not $res.PaidChecked) {
+            $res.Diag = ($diagList -join ',')
+        }
+    } catch {
+        $res.Diag = $_.Exception.Message
+    }
+
+    return $res
+}
+
+function Set-FetchPaidResult {
+    param($Info, [string]$FallbackId = '')
+    if (-not $Info) {
+        $script:CurrentPaidAppInfo   = $null
+        $script:CurrentPaidChecked   = $false
+        $script:CurrentPaidConfirmed = $false
+        if ($bdFetchPaidWarn) { $bdFetchPaidWarn.Visibility = 'Collapsed' }
+        return
+    }
+    $checked = [bool]$Info.PaidChecked
+    $isPaid  = ($checked -and [bool]$Info.IsPaid)
+    $script:CurrentPaidChecked   = $checked
+    $script:CurrentPaidAppInfo   = $Info
+    $script:CurrentPaidConfirmed = $false
+    Update-FetchPaidBanner
+
+    if (Get-Command Add-SessionLog -ErrorAction SilentlyContinue) {
+        $lbl = if ($Info.Title) { $Info.Title } elseif ($Info.ProductId) { $Info.ProductId } elseif ($Info.Pfn) { $Info.Pfn } else { $FallbackId }
+        if ($isPaid) {
+            $pr = if ($Info.PriceText) { " ($($Info.PriceText))" } else { '' }
+            Add-SessionLog 'WARN' "Paid Microsoft Store package detected [$($Info.Source)/$($Info.Market)]: $lbl$pr — launching without a Store license triggers 0x803F8001."
+        } elseif ($checked) {
+            Add-SessionLog 'INFO' "Store license check [$($Info.Source)/$($Info.Market)]: $lbl -> Free ($($Info.Diag))"
+        } elseif ($Info.Diag) {
+            Add-SessionLog 'WARN' "Store license check unresolved for ${lbl}: $($Info.Diag)"
+        }
+    }
+}
+
+function Invoke-OnDemandPaidCheck {
+    param([object[]]$SelectedItems)
+    $mainIt = $SelectedItems | Where-Object { $_.Category -ne 'dep' -and $_.FileName -match '(?i)\.(appx|appxbundle|msix|msixbundle)$' } | Select-Object -First 1
+    if (-not $mainIt) { return $true }
+
+    $fUrl  = if ($script:lastFetchedInput) { [string]$script:lastFetchedInput } else { '' }
+    $qType = if ($script:lastFetchedQuery -and $script:lastFetchedQuery.Type) { [string]$script:lastFetchedQuery.Type } else { '' }
+    $qVal  = if ($script:lastFetchedQuery -and $script:lastFetchedQuery.Value) { [string]$script:lastFetchedQuery.Value } else { '' }
+    if ([string]::IsNullOrWhiteSpace($qVal) -and -not [string]::IsNullOrWhiteSpace($mainIt.StoreId)) {
+        $sq = Resolve-StoreQueryInput -InputText $mainIt.StoreId
+        $qType = [string]$sq.Type
+        $qVal  = [string]$sq.Value
+    }
+    $mainFn     = [string]$mainIt.FileName
+    $prevStatus = if ($lblStatus) { $lblStatus.Text } else { '' }
+    $epoch      = [int]$script:_paidCheckEpoch
+
+    $script:_checkingPaidNow = $true
+    if ($btnDownload) { $btnDownload.IsEnabled = $false }
+    if ($progMain)    { $progMain.IsIndeterminate = $true }
+    Set-Status (T 'StatusCheckingPaid')
+
+    $ps = $null
+    $stillValid = $true
+    try {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript($script:StorePaidCheckScript.ToString()).AddArgument($fUrl).AddArgument($qType).AddArgument($qVal).AddArgument($mainFn).AddArgument([string]$script:Lang)
+        $ias = $ps.BeginInvoke()
+        $sw  = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $ias.IsCompleted -and $sw.ElapsedMilliseconds -lt 9000) {
+            if ($epoch -ne [int]$script:_paidCheckEpoch) { $stillValid = $false; break }
+            Invoke-DispatcherPump
+            Start-Sleep -Milliseconds 40
+        }
+        if ($stillValid -and $ias.IsCompleted) {
+            $out = $ps.EndInvoke($ias)
+            if ($epoch -ne [int]$script:_paidCheckEpoch) {
+                $stillValid = $false
+            } elseif ($out -and $out.Count -gt 0) {
+                Set-FetchPaidResult $out[0] $qVal
+            }
+        } else {
+            try { $ps.BeginStop($null, $null) | Out-Null } catch {}
+            if ($stillValid -and (Get-Command Add-SessionLog -ErrorAction SilentlyContinue)) {
+                Add-SessionLog 'WARN' "On-demand Store license check timed out for $mainFn."
+            }
+        }
+    } catch {
+        if ($stillValid -and (Get-Command Add-SessionLog -ErrorAction SilentlyContinue)) {
+            Add-SessionLog 'WARN' "On-demand Store license check error: $($_.Exception.Message)"
+        }
+    } finally {
+        if ($ps) { try { $ps.Dispose() } catch {} }
+        if ($progMain) { $progMain.IsIndeterminate = $false }
+        $script:_checkingPaidNow = $false
+        if ($stillValid -and $prevStatus) { Set-Status $prevStatus }
+        Update-ActionButtonsState
+    }
+    return $stillValid
+}
+
+function Update-FetchPaidBanner {
+    if (-not $bdFetchPaidWarn) { return }
+    $info = $script:CurrentPaidAppInfo
+    $hasPkgs = ($script:Packages -and $script:Packages.Count -gt 0)
+    if (-not $info -or -not $info.IsPaid -or -not $hasPkgs) {
+        $bdFetchPaidWarn.Visibility = 'Collapsed'
+        return
+    }
+    $titleTxt = if (-not [string]::IsNullOrWhiteSpace($info.PriceText)) {
+        (T 'PaidWarnTitle') -f $info.PriceText
+    } else {
+        (T 'PaidWarnTitleNoPrice')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($info.Title)) {
+        $titleTxt = "$titleTxt — $($info.Title)"
+    }
+    $bodyTxt = (T 'PaidWarnBody')
+    if ($info.HasTrial) {
+        $bodyTxt += (T 'PaidWarnTrialNote')
+    }
+    if ($lblFetchPaidTitle) { $lblFetchPaidTitle.Text = $titleTxt }
+    if ($lblFetchPaidMsg)   { $lblFetchPaidMsg.Text   = $bodyTxt }
+    if ($btnFetchPaidOpenStore) {
+        $btnFetchPaidOpenStore.Content = (T 'BtnOpenStoreShort')
+        $hasTarget = (-not [string]::IsNullOrWhiteSpace($info.ProductId) -or -not [string]::IsNullOrWhiteSpace($info.Pfn))
+        $btnFetchPaidOpenStore.Visibility = if ($hasTarget) { 'Visible' } else { 'Collapsed' }
+    }
+    $bdFetchPaidWarn.Visibility = 'Visible'
+}
+
+function Clear-FetchPaidWarning {
+    $script:_paidCheckEpoch++
+    $script:CurrentPaidAppInfo   = $null
+    $script:CurrentPaidChecked   = $false
+    $script:CurrentPaidConfirmed = $false
+    if ($bdFetchPaidWarn) { $bdFetchPaidWarn.Visibility = 'Collapsed' }
+}
+
+function Confirm-PaidStoreAction {
+    param([ValidateSet('Download','Install')][string]$Action = 'Download')
+    $info = $script:CurrentPaidAppInfo
+    if (-not $info -or -not $info.IsPaid -or $script:CurrentPaidConfirmed) { return $true }
+    $appLabel = if (-not [string]::IsNullOrWhiteSpace($info.Title)) {
+        $info.Title
+    } elseif (-not [string]::IsNullOrWhiteSpace($info.ProductId)) {
+        $info.ProductId
+    } elseif (-not [string]::IsNullOrWhiteSpace($info.Pfn)) {
+        $info.Pfn
+    } else {
+        'Store App'
+    }
+    $pricePart = if (-not [string]::IsNullOrWhiteSpace($info.PriceText)) { " ($($info.PriceText))" } else { '' }
+    $msgKey = if ($Action -eq 'Install') { 'PaidDlgMsgInstall' } else { 'PaidDlgMsgDownload' }
+    $detailsTxt = (T 'PaidDlgDetails')
+    if ($info.HasTrial) { $detailsTxt += (T 'PaidWarnTrialNote') }
+
+    $storeTargetUrl = if (-not [string]::IsNullOrWhiteSpace($info.ProductId)) {
+        "ms-windows-store://pdp/?ProductId=$($info.ProductId)"
+    } elseif (-not [string]::IsNullOrWhiteSpace($info.Pfn)) {
+        "ms-windows-store://pdp/?PFN=$($info.Pfn)"
+    } else { '' }
+
+    if ($storeTargetUrl) {
+        $openAction = { try { Start-Process $storeTargetUrl } catch {} }.GetNewClosure()
+        $res = Show-CustomMessageBox -Title (T 'PaidDlgTitle') -Icon Warning -Buttons YesNo `
+            -Message ((T $msgKey) -f $appLabel, $pricePart) `
+            -Details $detailsTxt `
+            -ExtraButtonText (T 'BtnOpenStoreShort') `
+            -ExtraButtonAction $openAction
+    } else {
+        $res = Show-CustomMessageBox -Title (T 'PaidDlgTitle') -Icon Warning -Buttons YesNo `
+            -Message ((T $msgKey) -f $appLabel, $pricePart) `
+            -Details $detailsTxt
+    }
+    if ($res -eq 'Yes') {
+        $script:CurrentPaidConfirmed = $true
+        return $true
+    }
+    return $false
+}
+
+if ($btnFetchPaidOpenStore) {
+    $btnFetchPaidOpenStore.Add_Click({
+        $info = $script:CurrentPaidAppInfo
+        if (-not $info) { return }
+        $url = if (-not [string]::IsNullOrWhiteSpace($info.ProductId)) {
+            "ms-windows-store://pdp/?ProductId=$($info.ProductId)"
+        } elseif (-not [string]::IsNullOrWhiteSpace($info.Pfn)) {
+            "ms-windows-store://pdp/?PFN=$($info.Pfn)"
+        } else { '' }
+        if ($url) {
+            try { Start-Process $url } catch { Set-Status ((T 'StoreOpenFailed') -f $_.Exception.Message) }
+        }
+    })
 }
 
 function Find-FetchCardHit {
@@ -6890,6 +12404,7 @@ $script:Packages.Add_CollectionChanged({
         $vis = Get-VisibleFetchPackages
         $lblFetchEmpty.Visibility = if ($vis.Count -eq 0) { 'Visible' } else { 'Collapsed' }
     }
+    if (Get-Command Update-SidebarBadges -ErrorAction SilentlyContinue) { Update-SidebarBadges }
 })
 
 # ── Onay Kutusu Seçim İzleyicisi / CheckBox Selection Tracker ──────────────────────────────────
@@ -6922,26 +12437,113 @@ $script:Packages.Add_CollectionChanged({
 # ── Paket Listesi / Package Catalog ───────────────────────────────────────
 $PackageList = ConvertFrom-Csv @'
 Identity,Family
+1Password,https://apps.microsoft.com/detail/9NZWS5X28P0J
+2fast - Two Factor Authenticator,https://apps.microsoft.com/detail/9P9D81GLH89Q
 5319275A.WhatsAppDesktop,https://apps.microsoft.com/detail/9NKSQGP7F2NH
 Adobe Acrobat Reader DC,https://apps.microsoft.com/detail/XPDP273C0XHQH2
+Adobe Creative Cloud,https://apps.microsoft.com/detail/XPDLPKWG9SW2WD
+Adobe Express,https://apps.microsoft.com/detail/9P94LH3Q1CP5
+Adobe Fresco,https://apps.microsoft.com/detail/XP8C8R0ZKZR27V
+Adobe Lightroom,https://apps.microsoft.com/detail/XPDP264X2DK8NB
+Adobe Photoshop,https://apps.microsoft.com/detail/XPFD4T9N395QN6
 AdobeSystemsIncorporated.AdobePhotoshopExpress,https://apps.microsoft.com/detail/9WZDNCRFJ27N
+Affinity by Canva,https://apps.microsoft.com/detail/9NW9CX6H2JGL
+AIMP,https://apps.microsoft.com/detail/9PCLLLH15SMT
+Alpine WSL,https://apps.microsoft.com/detail/9P804CRF0395
+Amazon Kindle,https://apps.microsoft.com/detail/9P8JQ0JJSTLL
+Amazon Music,https://apps.microsoft.com/detail/9NMS233VM4Z9
+Amazon Prime Video for Windows,https://apps.microsoft.com/detail/9P6RC76MSMMJ
 Amazon.AmazonAppstore,https://apps.microsoft.com/detail/9NJHK44TTKSX
+Ambie White Noise,https://apps.microsoft.com/detail/9P07XNM5CHP0
 AMD.AMDRadeonSoftware,https://apps.microsoft.com/detail/9NZ1BJQN6BHL
+AnyViewer - Remote Desktop Software,https://apps.microsoft.com/detail/XPDP1L1HQ6TBT5
 AppControl Manager,https://apps.microsoft.com/detail/9PNG1JDDTGP8
+Apple TV,https://apps.microsoft.com/detail/9NM4T8B9JQZ1
 AppleInc.AppleDevices,https://apps.microsoft.com/detail/9NP83LWLPZ9K
 AppleInc.AppleMusicWin,https://apps.microsoft.com/detail/9PFHDD62MXS1
 AppleInc.iTunes,https://apps.microsoft.com/detail/9PB2MZ1ZMB1S
+Arc,https://apps.microsoft.com/detail/XPFMDW72VHTTX9
+Audacity,https://apps.microsoft.com/detail/XP8K0J757HHRDW
+Auto Dark Mode,https://apps.microsoft.com/detail/XP8JK4HZBVF435
+BeWidgets,https://apps.microsoft.com/detail/9NQ07FG50H2Q
+Bitwarden Password Manager,https://apps.microsoft.com/detail/9PJSDV0VPK04
 Blender,https://apps.microsoft.com/detail/9PP3C07GTVRH
 Blender 3.6 LTS,https://apps.microsoft.com/detail/9PF6NVNS3F0P
+Brave Browser,https://apps.microsoft.com/detail/XP8C9QZMS2PC1T
+BreeZip - ZIP RAR & 7Z,https://apps.microsoft.com/detail/9PB13JL37ZV4
+Canva,https://apps.microsoft.com/detail/XP8K17RNMM8MTN
+CapCut,https://apps.microsoft.com/detail/XP9KN75RRB9NHS
+ChatGPT,https://apps.microsoft.com/detail/9PLM9XGG6VKS
+Cinebench,https://apps.microsoft.com/detail/9PGZKJC81Q7J
+Claude,https://apps.microsoft.com/detail/9P6K58THS811
+Clip Studio Paint,https://apps.microsoft.com/detail/XPDP32QDDFL4PK
 Clipchamp.Clipchamp,https://apps.microsoft.com/detail/9P1J8S7CCWWT
+Crunchyroll,https://apps.microsoft.com/detail/9WZDNCRFJ15T
 CrystalDiskInfo,https://apps.microsoft.com/detail/XP8K4RGX25G3GM
+CrystalDiskMark,https://apps.microsoft.com/detail/9NBLGGH4Z6F2
+CUE Splitter,https://apps.microsoft.com/detail/9NBLGGH43MH5
+Cyberduck,https://apps.microsoft.com/detail/9NBLGGH43HTB
+Debian,https://apps.microsoft.com/detail/9MSVKQC78PK6
+DeepL Translate,https://apps.microsoft.com/detail/XPDNX7G06BLH2G
+Deezer Music,https://apps.microsoft.com/detail/9NBLGGH6J7VV
+Dell Display and Peripheral Manager,https://apps.microsoft.com/detail/XPDNLRSZS027N2
+DevToys,https://apps.microsoft.com/detail/9PGCV4V3BK4W
+Diarium - Journal Diary & Daily Notes,https://apps.microsoft.com/detail/9NBLGGH4VZZ1
+Discord,https://apps.microsoft.com/detail/XPDC2RH70K22MN
+Disney+,https://apps.microsoft.com/detail/9NXQXXLFST89
+djay Pro - DJ App & AI Mixer,https://apps.microsoft.com/detail/9P9RB7ZF49XK
+Docker Desktop,https://apps.microsoft.com/detail/XP8CBJ40XLBWKX
+Dolby Access,https://apps.microsoft.com/detail/9N0866FS04W8
+Drawboard PDF + Notes,https://apps.microsoft.com/detail/9WZDNCRFHWQT
+Dropbox,https://apps.microsoft.com/detail/9NK4T08DHQ80
+DTS Sound Unbound,https://apps.microsoft.com/detail/9PJ0NKL8MCSJ
+DuckDuckGo Duck.ai & VPN,https://apps.microsoft.com/detail/9N74NHXCH1N6
+Duolingo - Language Lessons,https://apps.microsoft.com/detail/9WZDNCRCV5XN
+Dynamic Theme,https://apps.microsoft.com/detail/9NBLGGH1ZBKW
+EarTrumpet,https://apps.microsoft.com/detail/9NBLGGH516XP
+Epic Games Store,https://apps.microsoft.com/detail/XP99VR1BPSBQJ2
+Evernote,https://apps.microsoft.com/detail/9WZDNCRFJ3MB
+ExpressVPN,https://apps.microsoft.com/detail/XP9M14XF781P6R
+Facebook,https://apps.microsoft.com/detail/9WZDNCRFJ2WL
+Fedora Remix for WSL,https://apps.microsoft.com/detail/9N6GDM4K2HNC
+Files App,https://apps.microsoft.com/detail/9NGHP3DX8HDX
+Fluent Flyouts,https://apps.microsoft.com/detail/9PPCM05RW87X
+Fluent Search,https://apps.microsoft.com/detail/9NK1HLWHNP8S
+foobar2000,https://apps.microsoft.com/detail/9PB51GM7M33J
+Foxit PDF Reader,https://apps.microsoft.com/detail/XPFCG5NRKXQPKT
+Freda epub ebook reader,https://apps.microsoft.com/detail/9WZDNCRFJ43B
+FxSound,https://apps.microsoft.com/detail/XP8JK4TBQ03LZ4
 GIMP,https://apps.microsoft.com/detail/9pnsjclxdz0v
 GitHub Repo Downloader,https://apps.microsoft.com/detail/9nxp5h39xz49
+GOG GALAXY,https://apps.microsoft.com/detail/XPFFXW40W60KCF
+GOM Player - Free Video Player,https://apps.microsoft.com/detail/XP8LKPZT4X0Z0P
+Goodnotes,https://apps.microsoft.com/detail/9N92MC09DB30
+Grammarly - AI Writing and Grammar App,https://apps.microsoft.com/detail/XPDDXX9QW8N9D7
+HP (formerly HP Smart),https://apps.microsoft.com/detail/9N9PHDT62W94
+iCloud,https://apps.microsoft.com/detail/9PKTQ5699M62
+Inkscape,https://apps.microsoft.com/detail/9PD9BHGLFC7H
+Instagram,https://apps.microsoft.com/detail/9NBLGGH5L9XT
 Intel® Graphics Command Center,https://apps.microsoft.com/detail/9PLFNLNT3G5G
 Intel® Graphics Command Center (Beta),https://apps.microsoft.com/detail/9NMR79ZTJFTC
 Intel® Graphics Software,https://apps.microsoft.com/detail/9P8K5G2MWW6Z
+Intel® Killer™ Intelligence Center,https://apps.microsoft.com/detail/9PCWJKS4JSN1
 IrfanView,https://apps.microsoft.com/detail/9nl0r0jnnzm0
 IrfanView64,https://apps.microsoft.com/detail/9pjz3btl5pv6
+Kahoot! Create,https://apps.microsoft.com/detail/9N4JBJNFZC1L
+Kali Linux,https://apps.microsoft.com/detail/9PKR34TNCV07
+KDE Connect,https://apps.microsoft.com/detail/9N93MRMSXBF0
+Kodi,https://apps.microsoft.com/detail/9NBLGGH4T892
+Krita,https://apps.microsoft.com/detail/9N6X57ZGRW96
+Lenovo Smart Connect,https://apps.microsoft.com/detail/XP8JRF5SXV03ZM
+Lenovo Vantage,https://apps.microsoft.com/detail/9WZDNCRFJ4MV
+LibreOffice,https://apps.microsoft.com/detail/9PB80DCFP83W
+LinkedIn,https://apps.microsoft.com/detail/9WZDNCRFJ4Q7
+Lively Wallpaper,https://apps.microsoft.com/detail/9NTM2QC6QWS7
+Logitech Options,https://apps.microsoft.com/detail/XP8CMNZBBT99JW
+Mica For Everyone,https://apps.microsoft.com/detail/9P8V68P4Z78P
+Microsoft Azure Storage Explorer,https://apps.microsoft.com/detail/XP8CB0ZF99957V
+Microsoft Edge Browser,https://apps.microsoft.com/detail/XPFFTQ037JWMHS
+Microsoft Photos Legacy,https://apps.microsoft.com/detail/9NV2L4XVMCXM
 Microsoft.3DBuilder,https://apps.microsoft.com/detail/9WZDNCRFJ3T6
 Microsoft.AV1VideoExtension,https://apps.microsoft.com/detail/9MVZQVXJBQ9V
 Microsoft.AVCEncoderVideoExtension,https://apps.microsoft.com/detail/9PB0TRCNRHFX
@@ -7024,32 +12626,113 @@ Microsoft.WindowsStore,https://apps.microsoft.com/detail/9WZDNCRFJBMP
 Microsoft.WindowsSubsystemForAndroid,https://apps.microsoft.com/detail/9P3395VX91NR
 Microsoft.WindowsTerminal,https://apps.microsoft.com/detail/9N0DX20HK701
 Microsoft.XboxGamingOverlay,https://apps.microsoft.com/detail/9NZKPSTSNW4P
+Microsoft.XboxIdentityProvider,https://apps.microsoft.com/detail/9WZDNCRD1HKW
 Microsoft.YourPhone,https://apps.microsoft.com/detail/9NMPJ99VJBWV
 Microsoft.ZuneMusic,https://apps.microsoft.com/detail/9WZDNCRFJ3PT
 Microsoft.ZuneVideo,https://apps.microsoft.com/detail/9WZDNCRFJ3P2
 MicrosoftCorporationII.QuickAssist,https://apps.microsoft.com/detail/9P7BP5VNWKX5
 MicrosoftCorporationII.WindowsSubsystemForLinux,https://apps.microsoft.com/detail/9P9TQF7MRM4R
 MicrosoftWindows.Client.WebExperience,https://apps.microsoft.com/detail/9MSSGKG348SP
+Minecraft: Java Edition,https://apps.microsoft.com/detail/9PJ8266BHFWN
+Monitorian,https://apps.microsoft.com/detail/9NW33J738BL0
+Movavi Video Editor - Movie Maker,https://apps.microsoft.com/detail/XP9CBRT0JCQDDP
+Mozilla Thunderbird,https://apps.microsoft.com/detail/9MX7TGVGQFCL
+Mozilla Thunderbird Beta,https://apps.microsoft.com/detail/9PFQWVMSS45P
 Mozilla.Firefox,https://apps.microsoft.com/detail/9NZVDKPMR9RD
+Mp3tag,https://apps.microsoft.com/detail/9NN77TCQ1NC8
+MSI Center,https://apps.microsoft.com/detail/9NVMNJCR03XV
+MSIX Packaging Tool,https://apps.microsoft.com/detail/9N5LW3JBCXKF
 MSTeams,https://apps.microsoft.com/detail/XP8BT8DW290MPQ
+MuseScore Studio,https://apps.microsoft.com/detail/XP89BN2QWZXG3T
+MusicBee,https://apps.microsoft.com/detail/9P4CLT2RJ1RS
+MyASUS,https://apps.microsoft.com/detail/9N7R5S6B0ZZH
+NanaZip,https://apps.microsoft.com/detail/9N8G7TSCL18R
 Netflix,https://apps.microsoft.com/detail/9wzdncrfj3tj
+Ngrok,https://apps.microsoft.com/detail/9MVS1J51GMK6
+NordVPN,https://apps.microsoft.com/detail/XPDCH2PGGKQ7T7
+Notepads App,https://apps.microsoft.com/detail/9NHL4NSC67WM
+Notion,https://apps.microsoft.com/detail/XPDBVSS44R0L9H
+NuGet Package Explorer,https://apps.microsoft.com/detail/9WZDNCRDMDM3
+NVIDIA App,https://apps.microsoft.com/detail/XP8CLZL93F5Z4P
 NVIDIA.NVIDIAControlPanel,https://apps.microsoft.com/detail/9NF8H0H7WMLT
+OBS Studio,https://apps.microsoft.com/detail/XPFFH613W8V6LV
+Oh My Posh,https://apps.microsoft.com/detail/XP8K0HKJFRXGCK
+ONLYOFFICE,https://apps.microsoft.com/detail/XPDLH3XBZXQV23
+openSUSE Tumbleweed,https://apps.microsoft.com/detail/9MSSK2ZXXN11
+Opera Browser,https://apps.microsoft.com/detail/XP8CF6S8G2D5T6
+Opera GX,https://apps.microsoft.com/detail/XPDBZ4MPRKNN30
+Paint.NET,https://apps.microsoft.com/detail/9NBHCS1LX4R0
+PDF X: PDF Editor & PDF Reader,https://apps.microsoft.com/detail/9P3CP9G025RM
+Perplexity,https://apps.microsoft.com/detail/9P9XG917PWCJ
+Picture Viewer - Photos Image Editor,https://apps.microsoft.com/detail/9MZLLSPWDFNB
+Pinterest,https://apps.microsoft.com/detail/9PFHDSF91B9R
+Plex for Windows,https://apps.microsoft.com/detail/XP9CDQW6ML4NQN
+Polarr Pro Photo Editor,https://apps.microsoft.com/detail/9NBLGGH6BGX8
+PowerShell Preview,https://apps.microsoft.com/detail/9P95ZZKTNRN4
+Proton VPN,https://apps.microsoft.com/detail/XPDCFXVQD1H0S0
 PuTTY,https://apps.microsoft.com/detail/XPFNZKSKLBP7RJ
 Python Install Manager,https://apps.microsoft.com/detail/9nq7512cxl7t
 PythonSoftwareFoundation.Python.3.11,https://apps.microsoft.com/detail/9NRWMJP3717K
 PythonSoftwareFoundation.Python.3.12,https://apps.microsoft.com/detail/9ncvdn91xzqp
 PythonSoftwareFoundation.Python.3.13,https://apps.microsoft.com/detail/9PNRBTZXMB4Z
+Quick Share,https://apps.microsoft.com/detail/9PCTGDFXVZLJ
+QuickLook,https://apps.microsoft.com/detail/9NV4BS3L1H4S
+Raycast,https://apps.microsoft.com/detail/9PFXXSHC64H3
+Razer Chroma RGB for Streamers,https://apps.microsoft.com/detail/9PG8DNKL06M6
+Realtek Audio Control,https://apps.microsoft.com/detail/9P2B8MCSVPLN
+Reddit,https://apps.microsoft.com/detail/9NS3RBQ5HV5F
+Roblox - Windows,https://apps.microsoft.com/detail/9NBLGGGZM6WM
 Rufus,https://apps.microsoft.com/detail/9pc3h3v7q9ch
+Samsung Flow,https://apps.microsoft.com/detail/9NBLGGH5GB0M
+Samsung Galaxy Connect,https://apps.microsoft.com/detail/9NGW9K44GQ5F
+Samsung Gallery,https://apps.microsoft.com/detail/9NBLGGH4N9R9
 Samsung Magician,https://apps.microsoft.com/detail/XPDDT99J9GKB5C
+Samsung Notes,https://apps.microsoft.com/detail/9NBLGGH43VHV
+Screenbox Media Player,https://apps.microsoft.com/detail/9NTSNMSVCB5L
+ShareX,https://apps.microsoft.com/detail/9NBLGGH4Z1SP
+Shotcut,https://apps.microsoft.com/detail/9PLNFFL3P6LR
+Simple Radio Online,https://apps.microsoft.com/detail/9N4HX2X3F88H
+Sketchbook Pro,https://apps.microsoft.com/detail/9NPQCDPGJ6SZ
+Slack,https://apps.microsoft.com/detail/9WZDNCRDK3WP
+Snapchat,https://apps.microsoft.com/detail/9PF9RTKMMQ69
+Speedtest by Ookla,https://apps.microsoft.com/detail/9NBLGGH4Z1JC
 SpotifyAB.SpotifyMusic,https://apps.microsoft.com/detail/9NCBCSZSJRSB
+Surfshark VPN,https://apps.microsoft.com/detail/XP9KN848DQPDK9
+TeamViewer Remote,https://apps.microsoft.com/detail/XPDM17HK323C4X
 Telegram Desktop,https://apps.microsoft.com/detail/9nztwsqntd0s
 Telegram for Windows (Unigram),https://apps.microsoft.com/detail/9n97zckpd60q
+TIDAL - Music Streaming,https://apps.microsoft.com/detail/9NNCB5BS59PH
+TikTok,https://apps.microsoft.com/detail/9NH2GPH4JZS4
+Todoist: To-Do List & Calendar,https://apps.microsoft.com/detail/9MWF2DWS5Z9N
+TradingView,https://apps.microsoft.com/detail/9NDJWKSTBT25
+TranslucentTB,https://apps.microsoft.com/detail/9PF4KZ2VN4W9
+Trello,https://apps.microsoft.com/detail/9NBLGGH4XXVW
+Twinkle Tray: Brightness Slider,https://apps.microsoft.com/detail/9PLJWWSV01LK
+Ubisoft Connect - PC,https://apps.microsoft.com/detail/XPDP2QW12DFSFK
+Ubuntu,https://apps.microsoft.com/detail/9PDXGNCFSCZV
+Ubuntu 22.04 LTS,https://apps.microsoft.com/detail/9PN20MSR04DW
+Ubuntu 24.04 LTS,https://apps.microsoft.com/detail/9P7BDVKVNXZ6
+UniGetUI,https://apps.microsoft.com/detail/XPFFTQ032PTPHF
+Viber,https://apps.microsoft.com/detail/XPFM5P5KDWF0JP
 Visual Studio Code - Insiders,https://apps.microsoft.com/detail/XP8LFCZM790F6B
 Visual Studio Community,https://apps.microsoft.com/detail/XPDCFJDKLZJLP8
+Vivaldi Browser,https://apps.microsoft.com/detail/XP99GVQDX7JPR4
 VLC,https://apps.microsoft.com/detail/XPDM1ZW6815MQM
 VLC UWP,https://apps.microsoft.com/detail/9NBLGGH4VVNH
+Webex,https://apps.microsoft.com/detail/XPDLZV7R88FF1P
+WhatsApp Beta,https://apps.microsoft.com/detail/9NBDXK71NK08
+WiFi Analyzer,https://apps.microsoft.com/detail/9NBLGGH33N0N
+Windows File Recovery,https://apps.microsoft.com/detail/9N26S50LN705
+Windows Terminal Preview,https://apps.microsoft.com/detail/9N8G5RFZ9XK3
+WinDynamicDesktop,https://apps.microsoft.com/detail/9NM8N7DQ3Z5F
+WinSCP,https://apps.microsoft.com/detail/9P0PQ8B65N8X
+Wintoys,https://apps.microsoft.com/detail/9P8LTPGCBZXD
+WinUI 3 Gallery,https://apps.microsoft.com/detail/9P3JFPWWDZRC
+Wondershare Filmora - AI Video Editor,https://apps.microsoft.com/detail/XP8JNPKGTV6NRL
+WPS Office - PDF Word Excel PPT Viewer & Editor (UWP),https://apps.microsoft.com/detail/9NSGM705MQWC
+Xodo - PDF Reader & Editor,https://apps.microsoft.com/detail/9WZDNCRDJXP4
+Yandex Browser,https://apps.microsoft.com/detail/XPFCFKCNNTXGQD
 Zoom Workplace,https://apps.microsoft.com/detail/XP99J3KP4XZ4VV
-
 '@
 
 # ComboBox'a paket listesini yükle / Load package list into ComboBox
@@ -7248,7 +12931,7 @@ if ($cmbPackage -and $btnClearCapsule) {
         }
     )
     $btnClearCapsule.Add_Click({
-        $isBusy = [bool]($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install')))
+        $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
         if (-not $isBusy -and (-not $script:Packages -or $script:Packages.Count -eq 0)) {
             $script:ComboSuppressFilter = $true
             try {
@@ -7274,7 +12957,7 @@ $script:CardLeftClickHandler = [System.Windows.Input.MouseButtonEventHandler]{
         $script:SelectedFetchItem = $hit.Item
         if ($lvPackages) { $lvPackages.SelectedItem = $hit.Item }
         if (-not $hit.HitInteractive) {
-            $isBusy = [bool]($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install')))
+            $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
             if (-not $isBusy) {
                 $hit.Item.IsChecked = (-not [bool]$hit.Item.IsChecked)
                 Update-ActionButtonsState
@@ -7304,7 +12987,7 @@ if ($ctxFetchMenu) {
         $it = Get-SelectedItem
         if (-not $it) { $ctxFetchMenu.IsOpen = $false; return }
         $isWeb  = ($it.Url -match '^https?://')
-        $isBusy = [bool]($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install')))
+        $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
         if ($ctxCopyUrl)     { $ctxCopyUrl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' } }
         if ($ctxOpenUrl)     { $ctxOpenUrl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' } }
         if ($ctxRetryDl)     { $ctxRetryDl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' }; $ctxRetryDl.IsEnabled = (-not $isBusy) }
@@ -7381,12 +13064,32 @@ function Test-IsIdleFetchStatus([string]$msg) {
 }
 
 function Set-Status([string]$msg) {
+    $script:StatusKey  = $null
+    $script:StatusArgs = $null
     if ($lblStatus) { $lblStatus.Text = $msg }
     if ($lblFloatingSummary) { $lblFloatingSummary.ToolTip = if ([string]::IsNullOrWhiteSpace($msg)) { $null } else { $msg } }
     if ($statusBar) {
         $onFetchTab = (-not $NavList -or $NavList.SelectedIndex -eq 0)
         $statusBar.Visibility = if ($onFetchTab -and -not (Test-IsIdleFetchStatus $msg)) { 'Visible' } else { 'Collapsed' }
     }
+}
+
+# Çevrilebilir durum mesajları: anahtar+argümanlar saklanır; dil değiştiğinde
+# Set-Language → Update-StatusFromKey mesajı yeni dilde yeniden yazar.
+# / Localizable status messages: key+args are kept so Set-Language can re-render
+#   the message in the new language via Update-StatusFromKey.
+function Set-StatusLocalized {
+    param([string]$Key, [object[]]$FmtArgs = @())
+    Set-Status ((T $Key) -f $FmtArgs)
+    $script:StatusKey  = $Key
+    $script:StatusArgs = $FmtArgs
+}
+function Update-StatusFromKey {
+    if (-not $script:StatusKey) { return }
+    $k = $script:StatusKey; $a = $script:StatusArgs
+    try { Set-Status ((T $k) -f $a) } catch {}
+    $script:StatusKey  = $k
+    $script:StatusArgs = $a
 }
 
 
@@ -7433,10 +13136,18 @@ function Stop-InstalledRescan {
             }
             if ($script:instStoreRunspaces.Count -gt 0) { Start-Sleep -Milliseconds 50 }
         }
-        foreach ($rs in @($script:instStoreRunspaces)) {
-            try { $rs.PS.Dispose() } catch {}
-        }
+        # Kalan (hâlâ çalışan) pipeline'ların Dispose'u UI thread'ini bloklayabilir —
+        # arka planda dispose et. BeginStop zaten gönderildiği için kısa sürede biterler.
+        # / Disposing still-running pipelines can block the UI thread — dispose them in background.
+        $leftover = @($script:instStoreRunspaces)
         $script:instStoreRunspaces.Clear()
+        if ($leftover.Count -gt 0) {
+            [System.Threading.Tasks.Task]::Run([System.Action]{
+                foreach ($lr in $leftover) {
+                    try { $lr.PS.Dispose() } catch {}
+                }
+            }) | Out-Null
+        }
     }
     if ($script:instStorePool) {
         $poolToDispose = $script:instStorePool
@@ -7446,6 +13157,234 @@ function Stop-InstalledRescan {
         }) | Out-Null
     }
     $script:cancelRescan = $false
+}
+
+# ── Easter egg: sol üst logo'ya 5 hızlı tık → konfeti + sürpriz ──
+$script:_eggTmr = $null
+$script:_eggOpenedAt = [DateTime]::MinValue
+function Show-EasterEgg {
+    # Overlay kök grid'e (rootGrid) başlık çubuğunun altındaki 1. satıra eklenir.
+    # rootGrid'in hiç sütunu yok → overlay pencerenin tüm genişliğini kaplar.
+    # (Eskiden mainAreaGrid'e ekleniyordu; sütun ataması başarısız olunca overlay sidebar'ın
+    #  Auto genişlikli 0. sütununa düşüyor ve sol kartın içinde sıkışıyordu.)
+    $eggHost = $null
+    try { $eggHost = $window.FindName('rootGrid') } catch {}
+    if (-not $eggHost) { $eggHost = $rootGrid }
+    if (-not $eggHost) { return }
+    foreach ($c in @($eggHost.Children)) {
+        if ($c.Tag -eq 'easterEgg') { try { $eggHost.Children.Remove($c) } catch {} }
+    }
+    if ($script:_eggTmr) { try { $script:_eggTmr.Stop() } catch {}; $script:_eggTmr = $null }
+
+    $ov = New-Object System.Windows.Controls.Border
+    $ov.Tag = 'easterEgg'
+    [System.Windows.Controls.Grid]::SetRow($ov, 1)              # başlık çubuğunun altı: sidebar + içerik alanının tamamı
+    [System.Windows.Controls.Panel]::SetZIndex($ov, 9999)       # her şeyin üstünde kalsın
+    $ov.HorizontalAlignment = 'Stretch'; $ov.VerticalAlignment = 'Stretch'
+    $ov.Background = [System.Windows.Media.Brushes]::Transparent
+
+    $grid = New-Object System.Windows.Controls.Grid
+    # İki sütun: 0 = sidebar genişliği, 1 = içerik alanı. Yağmur iki sütuna da yayılır,
+    # sürpriz kartı ise içerik alanının tam ortasına oturur (sayfadaki metinlerle hizalı).
+    $eggSb = $null; $sbW = 0
+    try { $eggSb = $window.FindName('colSidebar'); if ($eggSb) { $sbW = [double]$eggSb.ActualWidth } } catch {}
+    $eggCol0 = New-Object System.Windows.Controls.ColumnDefinition
+    $eggCol0.Width = [System.Windows.GridLength]::new($sbW)
+    [void]$grid.ColumnDefinitions.Add($eggCol0)
+    [void]$grid.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
+    $cv = New-Object System.Windows.Controls.Canvas
+    $cv.ClipToBounds = $true   # parçacıklar canvas dışına taşmasın (başlık çubuğu butonlarını yemesin)
+    [System.Windows.Controls.Grid]::SetColumnSpan($cv, 2)
+    [void]$grid.Children.Add($cv)
+
+    # Merkez panel: 4 renkli kare + başlık + alt yazı
+    $panel = New-Object System.Windows.Controls.StackPanel
+    $panel.HorizontalAlignment = 'Center'; $panel.VerticalAlignment = 'Center'
+    $sqGrid = New-Object System.Windows.Controls.Grid
+    $sqGrid.Width = 48; $sqGrid.Height = 48; $sqGrid.Margin = '0,0,0,12'   # 2x(20+2+2) = 48 → kareler kırpılmasın
+    $sqGrid.HorizontalAlignment = 'Center'
+    $sqGrid.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition)) | Out-Null
+    $sqGrid.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition)) | Out-Null
+    $sqGrid.RowDefinitions.Add((New-Object System.Windows.Controls.RowDefinition)) | Out-Null
+    $sqGrid.RowDefinitions.Add((New-Object System.Windows.Controls.RowDefinition)) | Out-Null
+    $cols = @('#F25022','#7FBA00','#FFB900','#00A4EF')
+    $pos = @(@(0,0),@(0,1),@(1,1),@(1,0))   # (satır,sütun): kırmızı sol-üst, yeşil sağ-üst, sarı sağ-alt, mavi sol-alt
+    for ($i = 0; $i -lt 4; $i++) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Width = 20; $rc.Height = 20; $rc.Margin = '2'
+        $rc.Fill = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($cols[$i]))
+        [System.Windows.Controls.Grid]::SetRow($rc, $pos[$i][0])
+        [System.Windows.Controls.Grid]::SetColumn($rc, $pos[$i][1])
+        $sqGrid.Children.Add($rc) | Out-Null
+    }
+    [void]$panel.Children.Add($sqGrid)
+    $t1 = New-Object System.Windows.Controls.TextBlock
+    $t1.Text = (T 'EasterEggTitle'); $t1.FontSize = 20; $t1.FontWeight = 'Bold'
+    try { $t1.Foreground = $window.FindResource('TextPrimary') } catch { $t1.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(242,242,244)) }
+    $t1.HorizontalAlignment = 'Center'; $t1.TextAlignment = 'Center'; $t1.Margin = '0,0,0,6'
+    [void]$panel.Children.Add($t1)
+    $t2 = New-Object System.Windows.Controls.TextBlock
+    $t2.Text = (T 'EasterEggSub'); $t2.FontSize = 11
+    try { $t2.Foreground = $window.FindResource('TextSecondary') } catch { $t2.Foreground = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(168,168,176)) }
+    $t2.HorizontalAlignment = 'Center'; $t2.TextAlignment = 'Center'
+    [void]$panel.Children.Add($t2)
+    # Logo + başlık + alt yazı opak bir kartın içinde: arkadaki sayfa metni
+    # (örn. 'No packages loaded…') logo ile başlığın arasından görünmesin.
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '14'; $card.Padding = '60,28,60,26'; $card.BorderThickness = '1'   # yatayda daha geniş çerçeve
+    $card.HorizontalAlignment = 'Center'; $card.VerticalAlignment = 'Center'
+    $card.Margin = '0,0,10,0'   # mainContentSurface sağ boşluğu (10) → kart içerik yüzeyinin tam ortasında
+    try { $card.Background = $window.FindResource('CardBrush') } catch { $card.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(30,30,34)) }
+    try { $card.BorderBrush = $window.FindResource('BorderColor') } catch { $card.BorderBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(46,46,54)) }
+    $card.Child = $panel
+    # Gölge ayrı bir arka katmanda: Effect doğrudan kartta olursa metin ClearType'ını kaybedip bulanıklaşır
+    $cardShade = New-Object System.Windows.Controls.Border
+    $cardShade.CornerRadius = '14'; $cardShade.Margin = $card.Margin
+    $cardShade.Background = $card.Background
+    $cardShadow = New-Object System.Windows.Media.Effects.DropShadowEffect
+    $cardShadow.BlurRadius = 28; $cardShadow.ShadowDepth = 0; $cardShadow.Opacity = 0.55
+    $cardShadow.Color = [System.Windows.Media.Colors]::Black
+    $cardShade.Effect = $cardShadow
+    $cardHost = New-Object System.Windows.Controls.Grid
+    $cardHost.HorizontalAlignment = 'Center'; $cardHost.VerticalAlignment = 'Center'
+    [void]$cardHost.Children.Add($cardShade)
+    [void]$cardHost.Children.Add($card)
+    [System.Windows.Controls.Grid]::SetColumn($cardHost, 1)
+    [void]$grid.Children.Add($cardHost)
+    $ov.Child = $grid
+
+    # Konfeti: Canvas'ta rastgele açılıp dökülen Microsoft renkli kareler
+    $rng = New-Object System.Random
+    $eggColors = @('#F25022','#7FBA00','#FFB900','#00A4EF','#F2F2F4')
+    $eggRects = New-Object System.Collections.Generic.List[object]
+    # Başlangıç tahmini (ilk karede Canvas'ın gerçek boyutu okunup güncellenir)
+    $W = [Math]::Max(300, $eggHost.ActualWidth); $H = [Math]::Max(300, $eggHost.ActualHeight - 28)
+    for ($i = 0; $i -lt 36; $i++) {
+        $r = New-Object System.Windows.Shapes.Rectangle
+        $s = 5 + $rng.Next(9)
+        $r.Width = $s; $r.Height = $s
+        $r.Fill = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($eggColors[$rng.Next($eggColors.Count)]))
+        $r.Opacity = 0.55 + ($rng.NextDouble() * 0.4)
+        $rt = New-Object System.Windows.Media.RotateTransform
+        $r.RenderTransform = $rt
+        $px = $rng.NextDouble() * $W
+        $py = -20 - ($rng.NextDouble() * ($H * 0.6))
+        # Başlangıç konumu Canvas'a eklenmeden ÖNCE verilir. Verilmezse ilk timer tick'ine
+        # kadar Left/Top = NaN → (0,0) sayılıyor ve tüm parçacıklar ilk karede sol üstte,
+        # logonun üzerinde üst üste görünüyordu. Negatif Y = görünür alanın üstünde (kırpılır).
+        [System.Windows.Controls.Canvas]::SetLeft($r, $px)
+        [System.Windows.Controls.Canvas]::SetTop($r, $py)
+        [void]$cv.Children.Add($r)
+        $eggRects.Add(@{
+            El = $r; Rt = $rt; IsLetter = $false
+            X = $px
+            Y = $py
+            Vy = 2.4 + ($rng.NextDouble() * 3.2)
+            Phase = $rng.NextDouble() * 6.28
+            Spin = ($rng.NextDouble() - 0.5) * 6
+        })
+    }
+    # Büyük harf yağmuru — karelerin arasına dev harfler (Matrix usulü akan)
+    # Yalnızca temaya uygun aksan renginde ve istenen harf seti (G,G,L,E,M,A,S)
+    $letters = 'GGLEMAS'
+    $eggLetterBrush = $null
+    try { $eggLetterBrush = $window.FindResource('AccentBrush') } catch {}
+    if (-not $eggLetterBrush) { $eggLetterBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(242,242,244)) }
+    for ($i = 0; $i -lt 14; $i++) {
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Text = [string]$letters[$rng.Next($letters.Length)]
+        $tb.FontSize = 30 + $rng.Next(34)
+        $tb.FontWeight = 'Bold'
+        $tb.Foreground = $eggLetterBrush
+        $tb.Opacity = 0.30 + ($rng.NextDouble() * 0.30)
+        $ltr = New-Object System.Windows.Media.RotateTransform
+        $tb.RenderTransform = $ltr
+        $px = $rng.NextDouble() * $W
+        # Harfin tamamı görünür alanın üstünden başlasın (satır yüksekliği ≈ FontSize × 1.33)
+        $py = -($tb.FontSize * 1.4) - ($rng.NextDouble() * ($H * 0.7))
+        [System.Windows.Controls.Canvas]::SetLeft($tb, $px)
+        [System.Windows.Controls.Canvas]::SetTop($tb, $py)
+        [void]$cv.Children.Add($tb)
+        $eggRects.Add(@{
+            El = $tb; Rt = $ltr; IsLetter = $true
+            X = $px
+            Y = $py
+            Vy = 3.2 + ($rng.NextDouble() * 3.8)
+            Phase = $rng.NextDouble() * 6.28
+            Spin = ($rng.NextDouble() - 0.5) * 2
+        })
+    }
+    $script:_eggHost = $eggHost
+    $script:_eggOpenedAt = Get-Date
+    $ov.Add_MouseLeftButtonUp({
+        # Overlay artık logonun da üstünde: 5. tıklamanın bırakılması (MouseUp) overlay'e düşüp
+        # onu anında kapatmasın diye açılıştan sonraki kısa süre yok sayılır.
+        if (((Get-Date) - $script:_eggOpenedAt).TotalMilliseconds -lt 700) { return }
+        if ($script:_eggHost) {
+            foreach ($c in @($script:_eggHost.Children)) { if ($c.Tag -eq 'easterEgg') { try { $script:_eggHost.Children.Remove($c) } catch {} } }
+        }
+        if ($script:_eggTmr) { try { $script:_eggTmr.Stop() } catch {}; $script:_eggTmr = $null }
+    })
+    [void]$eggHost.Children.Add($ov)
+
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(33)
+    $script:_eggRects = $eggRects
+    $script:_eggRng   = $rng
+    $script:_eggW     = $W
+    $script:_eggH     = $H
+    $script:_eggLetters = $letters
+    $script:_eggCv    = $cv
+    $script:_eggCol0  = $eggCol0
+    $script:_eggSb    = $eggSb
+    $script:_eggTick = 0
+    $t.Add_Tick({
+        $script:_eggTick++
+        # Canvas'ın gerçek boyutunu kullan: içerik alanının tamamına yağsın, pencere boyutlanınca da uyum sağlasın
+        if ($script:_eggCv -and $script:_eggCv.ActualWidth -gt 0 -and $script:_eggCv.ActualHeight -gt 0) {
+            $script:_eggW = $script:_eggCv.ActualWidth; $script:_eggH = $script:_eggCv.ActualHeight
+        }
+        # Sidebar genişliği değişirse (pencere boyutu / DPI) kart içerik alanının ortasında kalsın
+        if ($script:_eggSb -and $script:_eggCol0 -and [Math]::Abs($script:_eggCol0.Width.Value - $script:_eggSb.ActualWidth) -gt 0.5) {
+            $script:_eggCol0.Width = [System.Windows.GridLength]::new($script:_eggSb.ActualWidth)
+        }
+        $tick = $script:_eggTick * 0.033
+        foreach ($p in $script:_eggRects) {
+            $p.Y += $p.Vy
+            $p.X += [Math]::Sin($tick * 1.7 + $p.Phase) * 0.7
+            $p.Rt.Angle += $p.Spin
+            # Harfler ara sıra değişsin (akan yazı etkisi)
+            if ($p.IsLetter -and ($script:_eggTick % 25) -eq 0) {
+                $p.El.Text = [string]$script:_eggLetters[$script:_eggRng.Next($script:_eggLetters.Length)]
+            }
+            [System.Windows.Controls.Canvas]::SetLeft($p.El, $p.X)
+            [System.Windows.Controls.Canvas]::SetTop($p.El, $p.Y)
+            if ($p.Y -gt ($script:_eggH + 60)) {
+                # Harfler de tamamen görünür alanın üstünden yeniden girsin (yarım harf belirmesin)
+                $p.Y = if ($p.IsLetter) { -($p.El.FontSize * 1.4) } else { -60 }
+                $p.X = $script:_eggRng.NextDouble() * $script:_eggW
+                if ($p.IsLetter) { $p.El.Text = [string]$script:_eggLetters[$script:_eggRng.Next($script:_eggLetters.Length)] }
+            }
+        }
+    })
+    $script:_eggTmr = $t
+    $t.Start()
+}
+
+# ── Alt bar (bottom pill) görünürlüğü — sekmeye göre sayfa + çubuk seçimi ──
+# Fetch'te pill her zaman görünür; Installed/Winget'te yalnızca o sekmenin
+# ilerleme çubuğu aktifken görünür. Sayfalar birbirini ezer (overlap), böylece
+# aynı hücrede birden fazla çubuk çakışmaz.
+function Update-BottomBarVisibility {
+    if (-not $bottomBarBorder) { return }
+    $idx = if ($NavList) { $NavList.SelectedIndex } else { 0 }
+    if ($bottomBar)       { $bottomBar.Visibility       = if ($idx -eq 0) { 'Visible' } else { 'Collapsed' } }
+    if ($bbInstalledPage) { $bbInstalledPage.Visibility = if ($idx -eq 1) { 'Visible' } else { 'Collapsed' } }
+    if ($bbWingetPage)    { $bbWingetPage.Visibility    = if ($idx -eq 2) { 'Visible' } else { 'Collapsed' } }
+    # Fetch/Installed/Winget: hap her zaman görünür (aksiyon butonları içeriyor);
+    # History/Settings'te gizli.
+    $show = ($idx -ge 0 -and $idx -le 2)
+    $bottomBarBorder.Visibility = if ($show) { 'Visible' } else { 'Collapsed' }
 }
 
 # ── Tab başına özel progress göster/gizle / Per-tab progress show/hide ──
@@ -7468,6 +13407,8 @@ function Show-TabProgress {
         'Settings'  { $bar = $progWingetUpdate; $lbl = $lblWingetUpdateStatus }
     }
     if ($bar) {
+        # Tüm sekmelerde ince çubuk artık alt pill'de (bottomBar) gösterilir;
+        # Installed'da ayrıca pnlInstalledLoading örtüsü animasyon sağlar.
         $bar.Visibility = 'Visible'
         if ($Indeterminate -or $Percent -lt 0) {
             $bar.IsIndeterminate = $true
@@ -7478,6 +13419,30 @@ function Show-TabProgress {
         }
     }
     if ($lbl -and $Message) { $lbl.Text = $Message }
+
+    # Installed: seçilen animasyon stiline göre örtü göster
+    if ($Tab -eq 'Installed' -and $pnlInstalledLoading) {
+        $m = Get-LoadingAnimMode
+        if ($m -eq 'None') {
+            $pnlInstalledLoading.Visibility = 'Collapsed'
+        } else {
+            $pnlInstalledLoading.Visibility = 'Visible'
+            if ($lblInstLoading) {
+                $lblInstLoading.Text = $(if ($Message) { $Message } else { 'Scanning...' })
+            }
+            if ($lblInstLoadingSub) { $lblInstLoadingSub.Text = '' }
+            if ($animInstProgress) {
+                if ($Indeterminate -or $Percent -lt 0) {
+                    $animInstProgress.IsIndeterminate = $true
+                } else {
+                    $animInstProgress.IsIndeterminate = $false
+                    $animInstProgress.Maximum = 100
+                    $animInstProgress.Value   = [Math]::Max(0, [Math]::Min(100, $Percent))
+                }
+            }
+        }
+    }
+    Update-BottomBarVisibility
 }
 function Hide-TabProgress {
     param(
@@ -7496,11 +13461,16 @@ function Hide-TabProgress {
     if ($bar) {
         $bar.IsIndeterminate = $false
         $bar.Value = 0
-        if ($bar -ne $progMain) { $bar.Visibility = 'Collapsed' }
+        # Çubuklar artık her zaman görünür (alt hap kalıcı); sadece sıfırlanır.
+        $bar.Visibility = 'Visible'
+    }
+    if ($Tab -eq 'Installed' -and $pnlInstalledLoading) {
+        $pnlInstalledLoading.Visibility = 'Collapsed'
     }
     if ($lbl) {
         if ($lbl -eq $lblStatus) { Set-Status '' } else { $lbl.Text = '' }
     }
+    Update-BottomBarVisibility
 }
 function Show-Cancel {
     param([string]$OpKey = 'default')
@@ -7523,6 +13493,7 @@ function Show-Cancel {
     }
     Update-ActionButtonsState
     if (Get-Command Update-InstalledActionButtons -ErrorAction SilentlyContinue) { Update-InstalledActionButtons }
+    if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
 }
 function Hide-Cancel {
     param([string]$OpKey = 'default')
@@ -7553,6 +13524,7 @@ function Hide-Cancel {
         }
         Update-ActionButtonsState
         if (Get-Command Update-InstalledActionButtons -ErrorAction SilentlyContinue) { Update-InstalledActionButtons }
+        if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
         return
     }
     if ($btnInstCancel)    { $btnInstCancel.Visibility    = 'Collapsed' }
@@ -7562,6 +13534,7 @@ function Hide-Cancel {
     if ($btnCancel)        { $btnCancel.Visibility        = 'Collapsed' }
     Update-ActionButtonsState
     if (Get-Command Update-InstalledActionButtons -ErrorAction SilentlyContinue) { Update-InstalledActionButtons }
+    if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
 }
 function Format-Size([long]$bytes) {
     if ($bytes -le 0) { return '-' }
@@ -7571,21 +13544,107 @@ function Format-Size([long]$bytes) {
     return "$bytes B"
 }
 
-# Tema metin rengi / Theme foreground brush
+# Tema metin rengi ve WCAG kontrast yardımcıları / Theme foreground & WCAG contrast helpers
+function Resolve-OpaqueBgColor {
+    param([System.Windows.Media.Color]$Bg)
+    if ($Bg.A -ge 255) { return $Bg }
+    $a = $Bg.A / 255.0
+    $baseHex = '#18181C'
+    try {
+        $pal = $script:Themes[$script:CurrentTheme]
+        if ($pal -and $pal.CardBrush) { $baseHex = $pal.CardBrush }
+    } catch {}
+    $base = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($baseHex)
+    return [System.Windows.Media.Color]::FromRgb(
+        [byte][math]::Round($Bg.R * $a + $base.R * (1.0 - $a)),
+        [byte][math]::Round($Bg.G * $a + $base.G * (1.0 - $a)),
+        [byte][math]::Round($Bg.B * $a + $base.B * (1.0 - $a))
+    )
+}
+function Get-RelativeLuminance {
+    param([System.Windows.Media.Color]$Color)
+    $vals = @($Color.R / 255.0, $Color.G / 255.0, $Color.B / 255.0)
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($vals[$i] -le 0.03928) { $vals[$i] = $vals[$i] / 12.92 }
+        else { $vals[$i] = [math]::Pow(($vals[$i] + 0.055) / 1.055, 2.4) }
+    }
+    return (0.2126 * $vals[0]) + (0.7152 * $vals[1]) + (0.0722 * $vals[2])
+}
+function Get-ContrastRatio {
+    param([System.Windows.Media.Color]$Fg, [System.Windows.Media.Color]$Bg)
+    $bgOpaque = Resolve-OpaqueBgColor $Bg
+    $l1 = Get-RelativeLuminance $Fg
+    $l2 = Get-RelativeLuminance $bgOpaque
+    if ($l1 -lt $l2) { $tmp = $l1; $l1 = $l2; $l2 = $tmp }
+    return ($l1 + 0.05) / ($l2 + 0.05)
+}
+function Resolve-ContrastColor {
+    param(
+        [System.Windows.Media.Color]$Fg,
+        [System.Windows.Media.Color]$Bg,
+        [double]$MinRatio = 4.5
+    )
+    $bgOpaque = Resolve-OpaqueBgColor $Bg
+    if ((Get-ContrastRatio $Fg $bgOpaque) -ge $MinRatio) { return $Fg }
+    $lightTarget = [System.Windows.Media.Color]::FromRgb(255, 255, 255)
+    $darkTarget  = [System.Windows.Media.Color]::FromRgb(8, 8, 12)
+    $toLight = ((Get-ContrastRatio $lightTarget $bgOpaque) -ge (Get-ContrastRatio $darkTarget $bgOpaque))
+    $target = if ($toLight) { $lightTarget } else { $darkTarget }
+    $lo = 0.0; $hi = 1.0; $best = $target
+    for ($step = 0; $step -lt 14; $step++) {
+        $mid = ($lo + $hi) / 2.0
+        $cand = [System.Windows.Media.Color]::FromRgb(
+            [byte][math]::Max(0, [math]::Min(255, [int][math]::Round($Fg.R + ($target.R - $Fg.R) * $mid))),
+            [byte][math]::Max(0, [math]::Min(255, [int][math]::Round($Fg.G + ($target.G - $Fg.G) * $mid))),
+            [byte][math]::Max(0, [math]::Min(255, [int][math]::Round($Fg.B + ($target.B - $Fg.B) * $mid)))
+        )
+        if ((Get-ContrastRatio $cand $bgOpaque) -ge $MinRatio) {
+            $best = $cand
+            $hi = $mid
+        } else {
+            $lo = $mid
+        }
+    }
+    return $best
+}
+function Get-ThemeResourceColor {
+    param([string]$Key, [string]$FallbackHex = '#F4F4F6')
+    try {
+        if ($window -and $window.Resources.Contains($Key)) {
+            $b = $window.Resources[$Key]
+            if ($b -is [System.Windows.Media.SolidColorBrush]) { return $b.Color }
+        }
+    } catch {}
+    $pal = if ($script:Themes -and $script:CurrentTheme) { $script:Themes[$script:CurrentTheme] } else { $null }
+    $hex = if ($pal -and $pal[$Key]) { $pal[$Key] } else { $FallbackHex }
+    return [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($hex)
+}
+function Get-ThemeResourceHex {
+    param([string]$Key, [string]$FallbackHex = '#F4F4F6')
+    $c = Get-ThemeResourceColor $Key $FallbackHex
+    if ($c.A -lt 255) { return ('#{0:X2}{1:X2}{2:X2}{3:X2}' -f $c.A, $c.R, $c.G, $c.B) }
+    return ('#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B)
+}
+function Get-ThemeBrushOrFallback {
+    param([string]$Key, [string]$FallbackHex)
+    try {
+        if ($window -and $window.Resources.Contains($Key)) {
+            $b = $window.Resources[$Key]
+            if ($b -is [System.Windows.Media.SolidColorBrush]) { return $b }
+        }
+    } catch {}
+    $nb = [System.Windows.Media.SolidColorBrush]::new((Get-ThemeResourceColor $Key $FallbackHex))
+    $nb.Freeze()
+    return $nb
+}
 function Get-PrimaryFgBrush {
-    $palette = $script:Themes[$script:CurrentTheme]
-    $hex = if ($palette.TextPrimary) { $palette.TextPrimary } else { '#F4F4F5' }
-    return New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($hex))
+    return Get-ThemeBrushOrFallback 'TextPrimary' $(if ($script:CurrentTheme -in $script:LightThemes) { '#18181B' } else { '#F4F4F6' })
 }
 function Get-SecondaryFgBrush {
-    $palette = $script:Themes[$script:CurrentTheme]
-    $hex = if ($palette.TextSecondary) { $palette.TextSecondary } else { '#A1A1AA' }
-    return New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($hex))
+    return Get-ThemeBrushOrFallback 'TextSecondary' $(if ($script:CurrentTheme -in $script:LightThemes) { '#45454D' } else { '#B8B8C2' })
 }
 function Get-WarningFgBrush {
-    $palette = $script:Themes[$script:CurrentTheme]
-    $hex = if ($palette.WarningFg) { $palette.WarningFg } elseif ($script:CurrentTheme -in $script:LightThemes) { '#52525B' } else { '#E7E7EB' }
-    return New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($hex))
+    return Get-ThemeBrushOrFallback 'WarningFg' $(if ($script:CurrentTheme -in $script:LightThemes) { '#3F3F46' } else { '#ECECF0' })
 }
 
 # ── Yükleme Animasyonu / Loading Spinner ────────────────────────────
@@ -7647,66 +13706,56 @@ function Stop-InstSpinner {
 }
 function Set-StatusBadge {
     param([object]$item, [string]$text, [string]$bgHex = '#27272A', [string]$fgHex = '#A1A1AA')
+    if ($null -eq $item) { return }
     $item.Status = $text
     try { $item.BadgeKey = "$bgHex|$fgHex" } catch {}
 
-    # Solid Accent hero badge (EN YENİ / LATEST)
+    $isLight = ($script:CurrentTheme -in $script:LightThemes)
+    $bgKey = $null; $fgKey = $null
     if ($bgHex -eq 'ACCENT') {
-        try {
-            $pal = $script:Themes[$script:CurrentTheme]
-            $acBg = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($pal.AccentBrush)
-            $acFg = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($pal.AccentFg)
-            $b1 = [System.Windows.Media.SolidColorBrush]::new($acBg); $b1.Freeze()
-            $b2 = [System.Windows.Media.SolidColorBrush]::new($acFg); $b2.Freeze()
-            $item.StatusBg = $b1
-            $item.StatusFg = $b2
-            return
-        } catch {}
-    }
-
-    # Accent-tinted success badge (Complete / Up to Date / Latest)
-    if ($bgHex -eq '#2A2A30' -and $fgHex -eq '#D4D4DA') {
-        try {
-            $accentHex = $script:Themes[$script:CurrentTheme].AccentBrush
-            $accentRaw = [System.Windows.Media.ColorConverter]::ConvertFromString($accentHex)
-            $ac = [System.Windows.Media.Color]$accentRaw
-            $alpha = if ($script:CurrentTheme -in $script:LightThemes) { [byte]32 } else { [byte]42 }
-            $bgColor = [System.Windows.Media.Color]::FromArgb($alpha, $ac.R, $ac.G, $ac.B)
-            $item.StatusBg = [System.Windows.Media.SolidColorBrush]::new($bgColor)
-            $item.StatusFg = [System.Windows.Media.SolidColorBrush]::new($ac)
-            return
-        } catch {}
-    }
-
-    if ($script:CurrentTheme -in $script:LightThemes) {
-        $bgHex = switch ($bgHex) {
-            '#2E2E35' { '#E4E4E7' }  # yellow -> light amber
-            '#2A2419' { '#E4E4E7' }  # amber -> light amber
-            '#2A2A30' { '#E4E4E7' }  # green -> light green
-            '#3A3A42' { '#E4E4E7' }  # red -> light red
-            '#26262B' { '#E4E4E7' }  # blue -> light blue
-            '#222228' { '#E4E4E7' }  # indigo (system) -> light indigo
-            '#1C1917' { '#E7E5E4' }  # stone (sideload) -> light stone
-            '#27272A' { '#E4E4E7' }  # gray -> light gray
-            default   { '#E4E4E7' }
-        }
-        $fgHex = switch ($fgHex) {
-            '#E7E7EB' { '#52525B' }  # yellow -> dark amber
-            '#F2F2F4' { '#52525B' }  # amber -> dark amber
-            '#D4D4DA' { '#3F3F46' }  # green -> dark green
-            '#D4D4DA' { '#3F3F46' }  # green -> dark green
-            '#F2F2F4' { '#27272A' }  # red -> dark red
-            '#C4C4CC' { '#3F3F46' }  # blue -> dark blue
-            '#C4C4CC' { '#3F3F46' }  # light blue -> dark blue
-            '#A8A8B0' { '#3F3F46' }  # indigo -> dark indigo
-            '#A8A29E' { '#44403C' }  # stone -> dark stone
-            '#A1A1AA' { '#3F3F46' }  # gray -> dark gray
-            '#71717A' { '#3F3F46' }  # gray -> dark gray
-            default   { '#18181B' }
+        $bgKey = 'AccentBrush'; $fgKey = 'AccentFg'
+    } else {
+        switch ($bgHex.ToUpperInvariant()) {
+            '#2E2E35' { $bgKey = 'WarningBg';     $fgKey = 'WarningFg' }
+            '#2A2419' { $bgKey = 'WarningBg';     $fgKey = 'WarningFg' }
+            '#2A2A30' { $bgKey = 'SuccessBg';     $fgKey = 'SuccessFg' }
+            '#3A3A42' { $bgKey = 'DangerBg';      $fgKey = 'DangerFg' }
+            '#26262B' { $bgKey = 'InfoBg';        $fgKey = 'InfoFg' }
+            '#222228' { $bgKey = 'MenuHover';     $fgKey = 'TextSecondary' }
+            '#1C1917' { $bgKey = 'CapsulePillBg'; $fgKey = 'TextSecondary' }
+            '#27272A' { $bgKey = 'MenuHover';     $fgKey = 'TextSecondary' }
         }
     }
-    $item.StatusBg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($bgHex))
-    $item.StatusFg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($fgHex))
+
+    try {
+        if ($bgKey -and $fgKey) {
+            $bgCol = Get-ThemeResourceColor $bgKey $(if ($isLight) { '#E4E4E7' } else { '#2A2A30' })
+            $fgCol = Get-ThemeResourceColor $fgKey $(if ($isLight) { '#18181B' } else { '#F4F4F6' })
+        } elseif ($isLight -and $bgHex -match '^#[0-4]') {
+            $bgCol = Get-ThemeResourceColor 'MenuHover' '#E4E4E7'
+            $fgCol = Get-ThemeResourceColor 'TextPrimary' '#18181B'
+        } else {
+            $bgCol = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($bgHex)
+            $fgCol = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($fgHex)
+        }
+        $safeFg = Resolve-ContrastColor $fgCol $bgCol 4.5
+        $b1 = [System.Windows.Media.SolidColorBrush]::new($bgCol); $b1.Freeze()
+        $b2 = [System.Windows.Media.SolidColorBrush]::new($safeFg); $b2.Freeze()
+        $item.StatusBg = $b1
+        $item.StatusFg = $b2
+        return
+    } catch {}
+
+    # Son çare: geçersiz/'ACCENT' değerleri burada tekrar denenmemeli —
+    # aksi hâlde ConvertFromString "Token is not valid" ile uygulamayı çökertir.
+    # / Last resort: never re-try invalid/'ACCENT' values here — ConvertFromString
+    #   would throw "Token is not valid" and take the whole app down.
+    try {
+        $safeBg = if ($bgHex -match '^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$') { $bgHex } else { '#27272A' }
+        $safeFg = if ($fgHex -match '^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$') { $fgHex } else { '#A1A1AA' }
+        $item.StatusBg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($safeBg))
+        $item.StatusFg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($safeFg))
+    } catch {}
 }
 function Update-ActionButtonsState {
     $visible = Get-VisibleFetchPackages
@@ -7737,17 +13786,16 @@ function Update-ActionButtonsState {
         }).Count
     }
 
-    $isBusy = [bool]($script:ActiveOpKeys -and (
-        $script:ActiveOpKeys.Contains('fetch') -or
-        $script:ActiveOpKeys.Contains('download') -or
-        $script:ActiveOpKeys.Contains('install')
-    ))
+    $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
 
     if ($btnDownload)    { $btnDownload.IsEnabled    = (-not $isBusy -and $canDownloadCount -gt 0) }
     if ($btnInstall)     { $btnInstall.IsEnabled     = (-not $isBusy -and $canInstallCount -gt 0) }
     if ($btnSelectAll)   { $btnSelectAll.IsEnabled   = (-not $isBusy -and $visCount -gt 0) }
     if ($btnDeselectAll) { $btnDeselectAll.IsEnabled = (-not $isBusy -and $visCount -gt 0) }
+    if ($btnFetchSelectAll)   { $btnFetchSelectAll.IsEnabled   = (-not $isBusy -and $visCount -gt 0) }
+    if ($btnFetchDeselectAll) { $btnFetchDeselectAll.IsEnabled = (-not $isBusy -and $visCount -gt 0) }
     if ($btnDownloadAll) { $btnDownloadAll.IsEnabled = (-not $isBusy -and $webCount -gt 0) }
+    if ($btnRetryFailed) { $btnRetryFailed.IsEnabled = (-not $isBusy) }
     if ($btnBrowse)      { $btnBrowse.IsEnabled      = (-not $isBusy) }
     if ($btnFetch)       { $btnFetch.IsEnabled       = (-not $isBusy) }
     if ($btnReset)       { $btnReset.IsEnabled       = $true }
@@ -7775,11 +13823,14 @@ function Update-ActionButtonsState {
 # ── Dil Uygula / Apply Language ─────────────────────────────────────────
 function Set-Language {
     $s = $script:Strings[$script:Lang]
-    if ($script:Lang -eq 'TR') { [PackageItem]::TitleLatest = 'Uygulama'; [PackageItem]::TitleDep = 'Ba' + [char]0x011F + [char]0x0131 + 'ml' + [char]0x0131 + 'l' + [char]0x0131 + 'klar'; [PackageItem]::TitleOld = 'Eski s' + [char]0x00FC + 'r' + [char]0x00FC + 'mler' }
-    else { [PackageItem]::TitleLatest = 'App'; [PackageItem]::TitleDep = 'Dependencies'; [PackageItem]::TitleOld = 'Older versions' }
+    [PackageItem]::TitleLatest = (T 'PkgTitleLatest')
+    [PackageItem]::TitleDep    = (T 'PkgTitleDep')
+    [PackageItem]::TitleOld    = (T 'PkgTitleOld')
     if (-not $script:window) { return }
-    $script:window.Title = $s.AppTitle
-    if ($script:txtTitleBar) { $script:txtTitleBar.Text = $s.AppTitle }
+    Update-StatusFromKey
+    $script:window.Title = "$($s.AppTitle)  v$script:AppVersion"
+    if ($script:txtTitleBar) { $script:txtTitleBar.Text = "$($s.AppTitle)  v$script:AppVersion" }
+    if ($lblAppVersion)     { $lblAppVersion.Text     = "v$script:AppVersion  ·  WPF Edition" }
 
     # Title bar tooltips
     if ($btnMinimize) { $btnMinimize.ToolTip = $s.TipMinimize }
@@ -7810,6 +13861,8 @@ function Set-Language {
     if ($btnFetch)        { $btnFetch.Content       = $s.BtnFetch }
     if ($btnSelectAll)    { $btnSelectAll.Content   = $s.BtnSelectAll }
     if ($btnDeselectAll)  { $btnDeselectAll.Content = $s.BtnDeselectAll }
+    if ($btnFetchSelectAll)   { $btnFetchSelectAll.Content   = $s.BtnSelectAll;   $btnFetchSelectAll.ToolTip   = $s.TipSelectAll }
+    if ($btnFetchDeselectAll) { $btnFetchDeselectAll.Content = $s.BtnDeselectAll; $btnFetchDeselectAll.ToolTip = $s.TipDeselectAll }
     if ($btnDownloadAll)  { $btnDownloadAll.Content = $s.BtnDownloadAll }
     if ($btnRetryFailed)  { $btnRetryFailed.Content = $s.BtnRetryFailed }
     if ($btnBrowse)       { $btnBrowse.Content      = $s.BtnBrowse }
@@ -7818,6 +13871,7 @@ function Set-Language {
     if ($chkFetchHideOlder) { $chkFetchHideOlder.Content = $s.ChkHideOlder; $chkFetchHideOlder.ToolTip = $s.TipHideOlder }
     if ($lblFetchEmpty)   { $lblFetchEmpty.Text     = $s.FetchEmpty }
     if ($lblFetchHint)    { $lblFetchHint.Text      = $s.FetchHint }
+    if (Get-Command Update-FetchPaidBanner -ErrorAction SilentlyContinue) { Update-FetchPaidBanner }
     if ($cmbPackage)      { $cmbPackage.Tag         = $s.PhSearchCapsule }
     if ($btnClearCapsule) { $btnClearCapsule.ToolTip = $s.TipReset }
     if ($btnDownload)     { $btnDownload.Content    = $s.BtnDownload }
@@ -7923,12 +13977,9 @@ function Set-Language {
     if ($btnDlRefresh)    { $btnDlRefresh.Content    = $s.BtnDlRefresh;    $btnDlRefresh.ToolTip    = $s.TipDlRefresh }
     if ($btnDlOpenFolder) { $btnDlOpenFolder.Content = $s.BtnDlOpenFolder; $btnDlOpenFolder.ToolTip = $s.TipDlOpenFolder }
     if ($btnDlCleanPart)  { $btnDlCleanPart.Content  = $s.BtnDlCleanPart;  $btnDlCleanPart.ToolTip  = $s.TipDlCleanPart }
+    if ($btnDlClear)      { $btnDlClear.Content      = $s.BtnDlClear;      $btnDlClear.ToolTip      = $s.TipDlClear }
     if ($btnLogCopy)      { $btnLogCopy.Content      = $s.BtnLogCopy;      $btnLogCopy.ToolTip      = $s.TipLogCopy }
     if ($btnLogClear)     { $btnLogClear.Content     = $s.BtnLogClear;     $btnLogClear.ToolTip     = $s.TipLogClear }
-    if ($script:window -and $script:window.Resources) {
-        $script:window.Resources['LocCardInstall'] = $s.BtnCardInstall
-        $script:window.Resources['LocCardOpen']    = $s.BtnCardOpen
-    }
 
     # History tab toolbar & context menu
     if ($txtHistorySearch)   { $txtHistorySearch.Tag     = $s.PhHistorySearch; $txtHistorySearch.ToolTip = $s.TipHistorySearch }
@@ -8159,6 +14210,28 @@ function Set-SettingsTabTexts {
             }
         }
     }
+    if ($lblSetAnim)    { $lblSetAnim.Text    = $s.SetAnimLabel }
+    if ($lblSetAnimSub) { $lblSetAnimSub.Text = $s.SetAnimSub }
+    if ($cmbSettingsAnim) {
+        foreach ($ci in $cmbSettingsAnim.Items) {
+            switch ([string]$ci.Tag) {
+                'Spinner'  { $ci.Content = $s.AnimSpinner }
+                'Dots'     { $ci.Content = $s.AnimDots }
+                'Progress' { $ci.Content = $s.AnimProgress }
+                'None'     { $ci.Content = $s.AnimNone }
+            }
+        }
+    }
+    if ($lblSetView)    { $lblSetView.Text    = $s.SetViewLabel }
+    if ($lblSetViewSub) { $lblSetViewSub.Text = $s.SetViewSub }
+    if ($cmbSettingsView) {
+        foreach ($ci in $cmbSettingsView.Items) {
+            switch ([string]$ci.Tag) {
+                'List' { $ci.Content = $s.ViewList }
+                'Grid' { $ci.Content = $s.ViewGrid }
+            }
+        }
+    }
     if ($lblSetDlFolder)  { $lblSetDlFolder.Text  = $s.SetDlFolderLabel }
     if ($lblSetArch)      { $lblSetArch.Text      = $s.SetArchLabel }
     if ($lblSetArchSub)   { $lblSetArchSub.Text   = $s.SetArchSub }
@@ -8177,6 +14250,14 @@ function Set-SettingsTabTexts {
     if ($lblSetWaveSub)   { $lblSetWaveSub.Text   = $s.SetWaveSub }
     if ($lblSetRuntimeHdr){ $lblSetRuntimeHdr.Text = $s.SetRuntimeLabel }
     if ($lblSetTargetOS)  { $lblSetTargetOS.Text  = $s.SetTargetOSLabel }
+
+    # Update card
+    if ($lblUpdateHdr)    { $lblUpdateHdr.Text    = $s.SetUpdateLabel }
+    if ($lblSetUpdateChecks)    { $lblSetUpdateChecks.Text    = $s.SetUpdateChecksLabel }
+    if ($lblSetUpdateChecksSub) { $lblSetUpdateChecksSub.Text = $s.SetUpdateChecksSub }
+    if ($btnCheckUpdate)  { $btnCheckUpdate.Content = $s.SetUpdateCheckBtn; $btnCheckUpdate.ToolTip = $s.TipCheckAppUpdate }
+    if ($btnApplyUpdate)  { $btnApplyUpdate.Content = $s.SetUpdateNowBtn; $btnApplyUpdate.ToolTip = $s.TipUpdateNow }
+    if (Get-Command Update-AppUpdateStatusText -ErrorAction SilentlyContinue) { Update-AppUpdateStatusText }
 
     # Localize Overlay ComboBox items while preserving canonical Tag
     if ($cmbSettingsOverlay) {
@@ -8197,6 +14278,12 @@ function Set-SettingsTabTexts {
     if ($btnUpdateWinget)       { $btnUpdateWinget.Content       = $s.SetWingetUpdateBtn; $btnUpdateWinget.ToolTip = $s.TipUpdateWinget }
     if ($lblSetWingetVersion)   { $lblSetWingetVersion.Text      = $s.SetWingetVersion }
     if ($btnCheckWingetVersion) { $btnCheckWingetVersion.Content = $s.SetWingetCheckBtn;  $btnCheckWingetVersion.ToolTip = $s.TipCheckWinget }
+    if ($lblSetWingetRepair)    { $lblSetWingetRepair.Text    = $s.SetWingetRepair }
+    if ($lblSetWingetRepairSub) { $lblSetWingetRepairSub.Text = $s.SetWingetRepairSub }
+    if ($btnRepairWinget)       { $btnRepairWinget.Content     = $s.SetWingetRepairBtn; $btnRepairWinget.ToolTip = $s.TipRepairWinget }
+    if ($lblSetWingetAutoRepair)    { $lblSetWingetAutoRepair.Text    = $s.SetWingetAutoRepair }
+    if ($lblSetWingetAutoRepairSub) { $lblSetWingetAutoRepairSub.Text = $s.SetWingetAutoRepairSub }
+    if ($chkAutoRepairWinget)       { $chkAutoRepairWinget.ToolTip    = $s.TipAutoRepairWinget }
 
     # Settings control tooltips
     if ($cmbSettingsLang)       { $cmbSettingsLang.ToolTip       = $s.TipSetLang }
@@ -8268,35 +14355,72 @@ function Test-IsAppUpdatable {
 }
 
 function Update-SidebarBadges {
-    if ($bdNavInstalledBadge -and $lblNavInstalledBadge) {
-        $instUpd = 0
-        if ($script:InstalledApps -and $script:InstalledApps.Count -gt 0) {
-            $updTxt = (T 'BadgeUpdateAvailable')
-            $instUpd = @($script:InstalledApps | Where-Object {
-                $_.Status -eq $updTxt -or $_.Status -eq 'UPDATE AVAILABLE' -or $_.Status -eq 'GÜNCELLEME VAR'
-            }).Count
+    # Rozetler sekmedeki TOPLAM öğe sayısını gösterir (güncelleme sayısı değil)
+    if ($bdNavFetchBadge -and $lblNavFetchBadge) {
+        $fetchCnt = if ($script:Packages) { $script:Packages.Count } else { 0 }
+        if ($fetchCnt -gt 0) {
+            $lblNavFetchBadge.Text = "$fetchCnt"
+            $bdNavFetchBadge.Visibility = 'Visible'
+        } else {
+            $bdNavFetchBadge.Visibility = 'Collapsed'
         }
-        if ($instUpd -gt 0) {
-            $lblNavInstalledBadge.Text = "$instUpd"
+    }
+    if ($bdNavInstalledBadge -and $lblNavInstalledBadge) {
+        $instCnt = if ($script:InstalledApps) { $script:InstalledApps.Count } else { 0 }
+        if ($instCnt -gt 0) {
+            $lblNavInstalledBadge.Text = "$instCnt"
             $bdNavInstalledBadge.Visibility = 'Visible'
         } else {
             $bdNavInstalledBadge.Visibility = 'Collapsed'
         }
     }
     if ($bdNavWingetBadge -and $lblNavWingetBadge) {
-        $wgUpd = 0
-        if ($script:WingetAllPackages -and $script:WingetAllPackages.Count -gt 0) {
-            $ig = if (Get-Command Get-WingetIgnoredSet -ErrorAction SilentlyContinue) { Get-WingetIgnoredSet } else { $null }
-            $wgUpd = @($script:WingetAllPackages | Where-Object {
-                $_.HasUpdate -and (-not $ig -or -not $ig.Contains($_.Id))
-            }).Count
-        }
-        if ($wgUpd -gt 0) {
-            $lblNavWingetBadge.Text = "$wgUpd"
+        $wgCnt = if ($script:WingetAllPackages) { @($script:WingetAllPackages).Count } else { 0 }
+        if ($wgCnt -gt 0) {
+            $lblNavWingetBadge.Text = "$wgCnt"
             $bdNavWingetBadge.Visibility = 'Visible'
         } else {
             $bdNavWingetBadge.Visibility = 'Collapsed'
         }
+    }
+}
+
+# ── Kalıcı checkbox seçimleri / Persistent checkbox selections ──────────────
+# IsChecked (Installed) ve IsSelected (Winget) değişimlerini AppSettings'e yansıtır;
+# 1.5 sn debounce ile settings.json'a yazar. Pencere kapanışında flush edilir.
+$script:_selDirty = $false
+$script:_selSaveTmr = $null
+function Update-SavedSelections {
+    if (-not $script:AppSettings) { return }
+    $pfns = @()
+    if ($script:InstalledApps) {
+        $pfns = @($script:InstalledApps | Where-Object { $_.IsChecked } | ForEach-Object { "$($_.Url)" } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $ids = @()
+    if ($script:WingetAllPackages) {
+        $ids = @($script:WingetAllPackages | Where-Object { $_.IsSelected } | ForEach-Object { "$($_.Id)" } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $script:AppSettings.InstalledCheckedPfns = $pfns
+    $script:AppSettings.WingetSelectedIds    = $ids
+    $script:_selDirty = $true
+    if (-not $script:_selSaveTmr) {
+        $script:_selSaveTmr = New-Object System.Windows.Threading.DispatcherTimer
+        $script:_selSaveTmr.Interval = [TimeSpan]::FromMilliseconds(1500)
+        $script:_selSaveTmr.Add_Tick({
+            $script:_selSaveTmr.Stop()
+            if ($script:_selDirty) {
+                $script:_selDirty = $false
+                try { Save-AppSettings } catch {}
+            }
+        })
+    }
+    $script:_selSaveTmr.Stop()
+    $script:_selSaveTmr.Start()
+}
+function Save-SelectionStateNow {
+    if ($script:_selDirty) {
+        $script:_selDirty = $false
+        try { Save-AppSettings } catch {}
     }
 }
 
@@ -8368,14 +14492,9 @@ function Update-InstalledActionButtons {
     $visSelCount = if ($visCount -gt 0) { @($visible | Where-Object { $_.IsChecked }).Count } else { 0 }
     $selCount    = if ($totalCount -gt 0) { @($script:InstalledApps | Where-Object { $_.IsChecked }).Count } else { 0 }
 
-    $isBusy = [bool]($script:ActiveOpKeys -and (
-        $script:ActiveOpKeys.Contains('rescan') -or
-        $script:ActiveOpKeys.Contains('uninstall') -or
-        $script:ActiveOpKeys.Contains('fetch') -or
-        $script:ActiveOpKeys.Contains('download') -or
-        $script:ActiveOpKeys.Contains('install')
-    ))
+    $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
 
+    if ($btnRescan)            { $btnRescan.IsEnabled            = (-not $isBusy) }
     if ($btnUninstallSelected) { $btnUninstallSelected.IsEnabled = (-not $isBusy -and $selCount -gt 0) }
 
     $updatable = 0
@@ -8407,14 +14526,274 @@ function Update-InstalledActionButtons {
     }
 }
 
+# ── Tum sekmelerdeki "sistemi yoran" kontrolleri tek yerden pasiflestirir ──
+# ActiveOpKeys bos degilse (fetch/download/install/rescan/uninstall/winget/wingetself)
+# asagidaki kontroller devre disi kalir; islem bitince Hide-Cancel hepsini geri acar.
+function Update-GlobalBusyButtons {
+    $anyBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
+    if ($btnWingetRefresh)         { $btnWingetRefresh.IsEnabled         = (-not $anyBusy) }
+    if ($cmbWingetSource)          { $cmbWingetSource.IsEnabled          = (-not $anyBusy) }
+    if ($btnWingetMore)            { $btnWingetMore.IsEnabled            = (-not $anyBusy) }
+    if ($btnDlClear)               { $btnDlClear.IsEnabled               = (-not $anyBusy) }
+    if ($btnDlCleanPart)           { $btnDlCleanPart.IsEnabled           = (-not $anyBusy) }
+    $updEnabled = -not ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false)
+    if ($btnCheckUpdate)           { $btnCheckUpdate.IsEnabled           = ($updEnabled -and -not $anyBusy) }
+    if ($btnApplyUpdate)           { $btnApplyUpdate.IsEnabled           = ($updEnabled -and -not $anyBusy) }
+    if ($btnCheckWingetVersion)    { $btnCheckWingetVersion.IsEnabled    = (-not $anyBusy) }
+    if ($btnUpdateWinget)          { $btnUpdateWinget.IsEnabled          = (-not $anyBusy) }
+    if ($btnRepairWinget)          { $btnRepairWinget.IsEnabled          = (-not $anyBusy) }
+    if (Get-Command Update-WingetSelectionButtons -ErrorAction SilentlyContinue) { Update-WingetSelectionButtons }
+}
+
+# ── Liste / kart (ızgara) görünümü geçişi / List vs grid (card) view toggle ──
+$script:AppsGridView = $false
+$script:CardCtxItem   = $null
+$script:CardCtxItemWg = $null
+
+function Set-AppsViewMode {
+    param([bool]$Grid)
+    $script:AppsGridView = $Grid
+    $visList = if ($Grid) { 'Collapsed' } else { 'Visible' }
+    $visGrid = if ($Grid) { 'Visible' }   else { 'Collapsed' }
+
+    try { if ($lvInstalled)     { $lvInstalled.Visibility     = $visList } } catch {}
+    try { if ($svCardsInstalled){ $svCardsInstalled.Visibility= $visGrid } } catch {}
+    try { if ($lvWinget)        { $lvWinget.Visibility        = $visList } } catch {}
+    try { if ($svCardsWinget)   { $svCardsWinget.Visibility   = $visGrid } } catch {}
+    # Kart görünümünde başlık seçim kutusu gizli — yerine filtre satırında "All" göster
+    try { if ($chkWingetSelAll) { $chkWingetSelAll.Visibility = $visGrid } } catch {}
+
+    # Buton glifi: geçilecek görünümü gösterir (liste modunda ▦ = ızgaraya geç)
+    $glyph     = if ($Grid) { '☰' } else { '▦' }
+    $tipKey    = if ($Grid) { 'TipViewList' } else { 'TipViewGrid' }
+    $tipVal    = T $tipKey
+    foreach ($b in @($btnInstViewToggle, $btnWingetViewToggle)) {
+        try {
+            if ($b) { $b.Content = $glyph; if ($tipVal) { $b.ToolTip = $tipVal } }
+        } catch {}
+    }
+
+    # Ayarlar combo'sunu senkronla (SelectionChanged'i susturarak)
+    try {
+        if ($cmbSettingsView) {
+            $script:SyncingSettings = $true
+            try { $cmbSettingsView.SelectedIndex = if ($Grid) { 1 } else { 0 } } finally { $script:SyncingSettings = $false }
+        }
+    } catch {}
+
+    # Kaydet (sessiz)
+    try { Save-AppSettings } catch {}
+
+    # Görünüm değişince sütun sayısını yeniden hesapla (layout oturduktan sonra)
+    if ($window -and $window.Dispatcher) {
+        try {
+            $window.Dispatcher.BeginInvoke([System.Action]{
+                Update-CardsColumns $svCardsInstalled $cardsInstalled 195
+                Update-CardsColumns $svCardsWinget   $cardsWinget   195
+            }, [System.Windows.Threading.DispatcherPriority]::Loaded) | Out-Null
+        } catch {}
+    }
+}
+
+# Görsel ağacında türe göre ilk alt öğeyi bul / Find first visual descendant of type
+function Find-VisualDescendant($root, [type]$t) {
+    if ($null -eq $root) { return $null }
+    if ($root -is $t) { return $root }
+    $n = 0
+    try { $n = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($root) } catch { return $null }
+    for ($i = 0; $i -lt $n; $i++) {
+        $c = $null
+        try { $c = [System.Windows.Media.VisualTreeHelper]::GetChild($root, $i) } catch { continue }
+        $r = Find-VisualDescendant $c $t
+        if ($r) { return $r }
+    }
+    return $null
+}
+
+# Kart genişliğini görünür genişliğe göre ayarla — WrapPanel satırı tam doldurur.
+# NOT: UniformGrid ScrollViewer içinde görünür yüksekliği satırlara bölüp kartları
+# uzatıyordu; bu yüzden WrapPanel + dinamik Width (CardCellW) kullanılıyor.
+function Update-CardsColumns {
+    param($sv, $ic, [double]$perCol)
+    if (-not $sv -or $sv.ActualWidth -le 0) { return }
+    if (-not $window -or -not $window.Resources) { return }
+    # -36: kenar payları (~20) + ItemsControl Margin 8*2
+    $usable = $sv.ActualWidth - 36
+    if ($usable -le 0) { return }
+    $cols = [Math]::Max(1, [Math]::Floor($usable / $perCol))
+    # Her kart Border Margin=4 => satır başına cols*8 px boşluk düşülür
+    $cardW = [Math]::Floor(($usable - ($cols * 8)) / $cols)
+    if ($cardW -lt 120) { $cardW = 120 }
+    $cur = $null
+    try { $cur = [double]$window.Resources['CardCellW'] } catch {}
+    if ($null -eq $cur -or [Math]::Abs($cur - $cardW) -gt 0.5) {
+        $window.Resources['CardCellW'] = [double]$cardW
+        try { $window.UpdateLayout() } catch {}
+    }
+}
+
+# ── Izgara görünümünde pencereyi 3 sütun x 3 satır karta göre boyutlandır ──
+# Genişlik her zaman ayarlanır (tüm sekmeler aynı içerik genişliğini paylaşır,
+# svFetchResults proxy'si kullanılabilir). Yükseklik YALNIZCA kart alanı gerçekten
+# görünürken ölçülür — aksi halde farklı sekme chrome'u yüzünden yanlış hesaplanır.
+$script:_gridWDone  = $false  # proxy ile yaklaşık genişlik ayarlandı
+$script:_gridWExact = $false  # gerçek kart alanıyla kesin 3 sütun ayarlandı
+$script:_gridHDoneTabs = @{}  # sekme bazında yükseklik ölçümü tamamlandı mı (1=Installed, 2=Winget)
+$script:_gridTries  = 0
+function Resize-WindowForGridCards {
+    if (-not $script:AppsGridView -or -not $window) { return }
+    $didx = if ($NavList -and $NavList.SelectedIndex -eq 2) { 2 } else { 1 }
+    if ($script:_gridWExact -and $script:_gridHDoneTabs[$didx]) { return }
+    $script:_gridTries++
+    if ($script:_gridTries -gt 200) { $script:_gridWExact = $true; $script:_gridHDoneTabs[1] = $true; $script:_gridHDoneTabs[2] = $true; return }
+
+    $idx = if ($NavList) { $NavList.SelectedIndex } else { 0 }
+    $sv  = if ($idx -eq 2) { $svCardsWinget } else { $svCardsInstalled }
+    $ic  = if ($idx -eq 2) { $cardsWinget }   else { $cardsInstalled }
+    $svVisible = ($sv -and $sv.ActualWidth -gt 0)
+    $probe = if ($svVisible) { $sv } else { $svFetchResults }
+    if (-not $probe -or $probe.ActualWidth -le 0) { return }
+
+    # Genişlik: kart alanı ~660px => tam 3 sütun (perCol=195).
+    # Kart alanı gizliyken svFetchResults proxy'siyle yaklaşık ayarlanır;
+    # kart sekmesi gerçekten görünür olduğunda kesin ölçümle tekrar düzeltilir
+    # (proxy ile kart alanının genişliği birkaç px farklı olabilir).
+    $wChanged = $false
+    if ($svVisible) {
+        if (-not $script:_gridWExact) {
+            $dw = 660 - $sv.ActualWidth
+            if ([Math]::Abs($dw) -gt 2) {
+                $window.Width = [Math]::Max($window.MinWidth, $window.Width + $dw)
+                $wChanged = $true
+            }
+            $script:_gridWExact = $true
+        }
+    } elseif (-not $script:_gridWDone) {
+        $dw = 660 - $probe.ActualWidth
+        if ([Math]::Abs($dw) -gt 2) {
+            $window.Width = [Math]::Max($window.MinWidth, $window.Width + $dw)
+        }
+        $script:_gridWDone = $true
+    }
+
+    # Genişlik bu çağrıda değiştiyse kart metinleri yeniden sarar; yükseklik
+    # ölçümünü bir sonraki tick'e bırak (bayat rowH ile pencereyi bozmamak için).
+    if ($wChanged) { return }
+
+    # Winget sekmesi pencere yüksekliğini DEĞİŞTİRMEZ. Winget kartları (ID + kaynak satırı)
+    # Installed kartlarından uzun olduğu için 3 tam satır sığdırmak pencereyi ~45 px uzatıyor,
+    # diğer sekmelere dönünce de eski yüksekliğe inmiyordu. Yükseklik artık tüm sekmelerde
+    # ortak ve yalnızca Installed ölçümüyle belirleniyor; Winget kart alanı gerekirse kaydırılır.
+    # (Genişlik yukarıda yine ölçülür — iki sekmede de aynıdır.)
+    if ($didx -eq 2) { $script:_gridHDoneTabs[2] = $true; return }
+
+    # Yükseklik: yalnızca gerçek kart ScrollViewer ölçülebiliyorsa.
+    # Kartlar farklı yükseklikte olabildiği için satır aralığını ortalama yerine
+    # DOĞRUDAN ölçüyoruz: aynı satırdaki kartların Top değeri aynıdır; farklı
+    # satırların Top farkı gerçek satır aralığıdır (WrapPanel satırı en uzun
+    # karta göre boyutlanır). 4. satırın top'u - 1. satırın top'u = tam 3 satır.
+    if ($script:_gridHDoneTabs[$didx] -or -not $svVisible -or $sv.ViewportHeight -le 0) { return }
+    $needVp = 0.0
+    try {
+        $tops = New-Object System.Collections.Generic.List[double]
+        $count = [Math]::Min($ic.Items.Count, 16)
+        for ($ci = 0; $ci -lt $count; $ci++) {
+            $cont = $ic.ItemContainerGenerator.ContainerFromIndex($ci)
+            if (-not $cont -or $cont.ActualHeight -le 0) { continue }
+            $pt = $cont.TranslatePoint((New-Object System.Windows.Point(0, 0)), $sv)
+            if ($null -ne $pt) { $tops.Add($pt.Y) }
+        }
+        $distinct = @($tops | Sort-Object -Unique)
+        if ($distinct.Count -ge 4) {
+            $needVp = $distinct[3] - $distinct[0]
+        } elseif ($distinct.Count -ge 2) {
+            $pitch = $distinct[1] - $distinct[0]
+            $needVp = (($distinct[-1] - $distinct[0]) + $pitch)
+        }
+    } catch {}
+    if ($needVp -le 0) { return }
+
+    $dh = $needVp - $sv.ViewportHeight
+    if ([Math]::Abs($dh) -gt 2) {
+        $window.Height = [Math]::Max($window.MinHeight, $window.Height + $dh)
+    }
+    $script:_gridHDoneTabs[$didx] = $true
+
+    # Ölçülen son pencere boyutunu kaydet — sonraki açılışta doğrudan uygulanır,
+    # böylece kart sekmesine geçişteki boyut sıçraması pratikte sıfırlanır.
+    # Yükseklik sekme bazında saklanır (Installed/Winget toolbar'ları farklı
+    # yükseklikte olabilir); genişlik iki sekmede de aynıdır.
+    try {
+        if ($script:AppSettings) {
+            $script:AppSettings.GridWindowWidth  = "$([int]$window.Width)"
+            $hk = "GridWinH$didx"
+            $script:AppSettings.$hk = "$([int]$window.Height)"
+            if ($didx -eq 1) { $script:AppSettings.GridWindowHeight = "$([int]$window.Height)" }
+            Save-AppSettings
+        }
+    } catch {}
+}
+
+# ── Yükleme animasyonu stili (Installed + Winget ortak) / Loading animation style ──
+function Get-LoadingAnimMode {
+    $m = if ($script:AppSettings -and $script:AppSettings.LoadingAnim) { "$($script:AppSettings.LoadingAnim)" } else { 'Spinner' }
+    if ($m -notin @('Spinner','Dots','Progress','None')) { $m = 'Spinner' }
+    return $m
+}
+function Apply-LoadingAnimStyle {
+    $mode = Get-LoadingAnimMode
+    $vis = { param($on) if ($on) { 'Visible' } else { 'Collapsed' } }
+    if ($animWingetSpinner)  { $animWingetSpinner.Visibility  = (& $vis ($mode -eq 'Spinner')) }
+    if ($animWingetDots)     { $animWingetDots.Visibility     = (& $vis ($mode -eq 'Dots')) }
+    if ($animWingetProgress) { $animWingetProgress.Visibility = (& $vis ($mode -eq 'Progress')) }
+    if ($animInstSpinner)    { $animInstSpinner.Visibility    = (& $vis ($mode -eq 'Spinner')) }
+    if ($animInstDots)       { $animInstDots.Visibility       = (& $vis ($mode -eq 'Dots')) }
+    if ($animInstProgress)   { $animInstProgress.Visibility   = (& $vis ($mode -eq 'Progress')) }
+}
+
+# Kart görünümündeki Border'ı bul (Tag = bağlı öğe) / Locate card Border ancestor
+function Find-CardBorderAncestor($src) {
+    $cur = $src
+    while ($null -ne $cur) {
+        if ($cur -is [System.Windows.Controls.Border] -and $null -ne $cur.Tag) { return $cur }
+        try { $cur = [System.Windows.Media.VisualTreeHelper]::GetParent($cur) } catch { $cur = $null }
+    }
+    return $null
+}
+
+# Sağ tık menüsü hedefi: liste modunda DataGrid seçimi, kart modunda sağ tıklanan kart
+function Get-InstalledCtxTarget {
+    if ($lvInstalled -and $lvInstalled.SelectedItem) { return $lvInstalled.SelectedItem }
+    if ($script:AppsGridView) { return $script:CardCtxItem }
+    return $null
+}
+function Get-WingetCtxTarget {
+    if ($lvWinget -and $lvWinget.SelectedItem) { return $lvWinget.SelectedItem }
+    if ($script:AppsGridView) { return $script:CardCtxItemWg }
+    return $null
+}
+
 # ── Uygulama simgeleri / App icons (yerel manifest -> Store katalogu, arka planda) ──
 $script:IconDir = Join-Path $env:LOCALAPPDATA 'MStoreAppManager\icons'
 try { [void][System.IO.Directory]::CreateDirectory($script:IconDir) } catch {}
+# Bir kezlik .none onbellegi temizligi: apps.microsoft.com logo yedegi eklenmeden
+# once basarisiz sayilan ikonlarin tekrar denenmesini saglar.
+try {
+    $iconVerFile = Join-Path $script:IconDir 'cache.v3'
+    if (-not (Test-Path -LiteralPath $iconVerFile)) {
+        foreach ($pat in @('*.none', '*.mfnone')) {
+            Get-ChildItem -LiteralPath $script:IconDir -Filter $pat -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::WriteAllText($iconVerFile, '3')
+    }
+} catch {}
 $script:IconQueue = New-Object System.Collections.Queue
 $script:IconNet   = New-Object System.Collections.ArrayList
 $script:IconTried = @{}
+$script:DepIconKeyMap = @{}
 $script:IconPool  = $null
 $script:IconTimer = $null
+$script:LocalLogoCache = @{}
 
 function New-IconImage([string]$Path) {
     try {
@@ -8471,29 +14850,175 @@ function Find-LocalAppLogo([string]$Dir) {
 }
 
 $script:IconNetScript = {
-    param($key, $kind, $out)
+    param($key, $kind, $out, $pkgUrl)
+
+    # Paket dosyasının (.appx/.msix) kendi AppxManifest.xml'indeki logoyu çıkarır.
+    # Store'da ürün sayfası/logosu olmayan framework paketleri (örn. Microsoft.Services.Store.Engagement)
+    # için yedek yöntem. Dönüş: $true = ikon yazıldı, $false = pakette kullanılabilir logo yok.
+    # Ağ hataları fırlatılır; çağıran işaret dosyası yazmaz, ikon sonra tekrar denenir.
+    # / Fallback for packages without a Store listing: read the logo from the package's own
+    #   AppxManifest.xml. Returns $true if written, $false if the package has no usable logo.
+    function Save-ManifestLogo([string]$Url, [string]$OutPng) {
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('msam_' + [Guid]::NewGuid().ToString('N') + '.zip')
+        $zip = $null
+        try {
+            $len = -1L
+            try {
+                $rq = [System.Net.HttpWebRequest]::Create($Url)
+                $rq.Method = 'HEAD'; $rq.Timeout = 15000; $rq.UserAgent = 'Mozilla/5.0'
+                $rp = $rq.GetResponse(); $len = $rp.ContentLength; $rp.Close()
+            } catch { $len = -1L }
+            # Content-Length bilinmiyorsa (chunked CDN) yine de dene; akış 64MB'da kesilir
+            if ($len -gt 64MB) { return $false }
+
+            $gr = [System.Net.HttpWebRequest]::Create($Url)
+            $gr.Timeout = 60000; $gr.ReadWriteTimeout = 60000; $gr.UserAgent = 'Mozilla/5.0'
+            $gp = $gr.GetResponse()
+            $gs = $gp.GetResponseStream()
+            $fs = [System.IO.File]::Create($tmp)
+            try {
+                $buf = New-Object byte[] 65536
+                $total = 0L
+                while (($n = $gs.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt 64MB) { return $false }
+                    $fs.Write($buf, 0, $n)
+                }
+            } finally {
+                try { $fs.Close() } catch {}
+                try { $gs.Close() } catch {}
+                try { $gp.Close() } catch {}
+            }
+
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($tmp)
+            $map = @{}
+            foreach ($en in $zip.Entries) {
+                $nm = [Uri]::UnescapeDataString($en.FullName).Replace('\', '/').TrimStart('/').ToLowerInvariant()
+                if ($nm -and -not $map.ContainsKey($nm)) { $map[$nm] = $en }
+            }
+            if (-not $map.ContainsKey('appxmanifest.xml')) { return $false }
+            $sr = New-Object System.IO.StreamReader($map['appxmanifest.xml'].Open(), [System.Text.Encoding]::UTF8)
+            $xmlText = $sr.ReadToEnd(); $sr.Close()
+            $xml = New-Object System.Xml.XmlDocument
+            $xml.LoadXml($xmlText)
+
+            $cands = @()
+            foreach ($xp in @(
+                "//*[local-name()='Properties']/*[local-name()='Logo']",
+                "//*[local-name()='VisualElements']/@Square150x150Logo",
+                "//*[local-name()='VisualElements']/@Square44x44Logo")) {
+                $nd = $xml.SelectSingleNode($xp)
+                if ($nd -and -not [string]::IsNullOrWhiteSpace($nd.InnerText)) { $cands += $nd.InnerText.Trim() }
+            }
+
+            foreach ($c in $cands) {
+                $norm = $c.Replace('\', '/').TrimStart('/').ToLowerInvariant()
+                $hit = $null
+                if ($map.ContainsKey($norm)) {
+                    $hit = $map[$norm]
+                } else {
+                    # Ölçekli varyantlar: logo.scale-200.png, logo.targetsize-256.png vb.
+                    $dir  = if ($norm.Contains('/')) { $norm.Substring(0, $norm.LastIndexOf('/') + 1) } else { '' }
+                    $file = $norm.Substring($dir.Length)
+                    $ext  = [System.IO.Path]::GetExtension($file)
+                    $stem = [System.IO.Path]::GetFileNameWithoutExtension($file)
+                    $best = $null; $bestScore = -1
+                    foreach ($k in $map.Keys) {
+                        if (-not ($k.StartsWith("$dir$stem.") -and $k.EndsWith($ext))) { continue }
+                        if ($k.Substring($dir.Length).IndexOf('/') -ge 0) { continue }
+                        $mm = [regex]::Match($k, '(?:scale|targetsize)-(\d+)')
+                        $sc = if ($mm.Success) { [int]$mm.Groups[1].Value } else { 0 }
+                        # kontrast/tema/altform varyantları yalnızca başka seçenek yoksa
+                        if ($k -match 'contrast-|theme-|altform-') { $sc = [Math]::Max(0, $sc - 100000) }
+                        if ($sc -gt $bestScore) { $bestScore = $sc; $best = $map[$k] }
+                    }
+                    if (-not $best) {
+                        # Manifest yolu gerçek zip düzeniyle uyuşmuyorsa dosya adına göre tekrar dene
+                        # / Manifest path may not match zip layout — retry matching by file name only
+                        foreach ($k in $map.Keys) {
+                            $kb = $k.Substring($k.LastIndexOf('/') + 1)
+                            if (-not ($kb.StartsWith("$stem.") -and $kb.EndsWith($ext))) { continue }
+                            $mm = [regex]::Match($kb, '(?:scale|targetsize)-(\d+)')
+                            $sc = if ($mm.Success) { [int]$mm.Groups[1].Value } else { 0 }
+                            if ($kb -match 'contrast-|theme-|altform-') { $sc = [Math]::Max(0, $sc - 100000) }
+                            if ($sc -gt $bestScore) { $bestScore = $sc; $best = $map[$k] }
+                        }
+                    }
+                    $hit = $best
+                }
+                if ($hit -and $hit.Length -gt 0) {
+                    $fs = [System.IO.File]::Create("$OutPng.tmp")
+                    try { $es = $hit.Open(); try { $es.CopyTo($fs) } finally { $es.Close() } } finally { $fs.Close() }
+                    Move-Item -LiteralPath "$OutPng.tmp" -Destination $OutPng -Force
+                    return $true
+                }
+            }
+            return $false
+        } finally {
+            if ($zip) { $zip.Dispose() }
+            try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
+        }
+    }
+
     try {
         [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-        $e = [System.Uri]::EscapeDataString($key)
-        $url = if ($kind -eq 'pfn') { "https://displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=PackageFamilyName&value=$e&market=TR&languages=tr-TR&fieldsTemplate=details" }
-               else                 { "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=$e&market=TR&languages=tr-TR&fieldsTemplate=details" }
         $wc = New-Object System.Net.WebClient
         $wc.Encoding = [System.Text.Encoding]::UTF8
-        $json = $wc.DownloadString($url) | ConvertFrom-Json
-        $p = @($json.Products)[0]
         $logo = $null
-        if ($p -and $p.LocalizedProperties) {
-            $lp0 = @($p.LocalizedProperties)[0]
-            if ($lp0.ProductTitle -and -not [string]::IsNullOrWhiteSpace([string]$lp0.ProductTitle)) {
-                try { [System.IO.File]::WriteAllText("$out.title", ([string]$lp0.ProductTitle).Trim(), [System.Text.Encoding]::UTF8) } catch {}
+        $storeAnswered = $false
+
+        if (Test-Path -LiteralPath "$out.none") {
+            # Katalog daha önce "logo yok" demiş; tekrar sorma, doğrudan paket yedeğine geç
+            $storeAnswered = $true
+        } else {
+            try {
+                $e = [System.Uri]::EscapeDataString($key)
+                $url = if ($kind -eq 'pfn') { "https://displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=PackageFamilyName&value=$e&market=TR&languages=tr-TR&fieldsTemplate=details" }
+                       else                 { "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=$e&market=TR&languages=tr-TR&fieldsTemplate=details" }
+                $json = $wc.DownloadString($url) | ConvertFrom-Json
+                $p = @($json.Products)[0]
+                if ($p -and $p.LocalizedProperties) {
+                    $lp0 = @($p.LocalizedProperties)[0]
+                    if ($lp0.ProductTitle -and -not [string]::IsNullOrWhiteSpace([string]$lp0.ProductTitle)) {
+                        try { [System.IO.File]::WriteAllText("$out.title", ([string]$lp0.ProductTitle).Trim(), [System.Text.Encoding]::UTF8) } catch {}
+                    }
+                    $imgs = @($lp0.Images | Where-Object { $_.ImagePurpose -eq 'Logo' -and $_.Uri } | Sort-Object { [Math]::Abs([int]$_.Width - 150) })
+                    if ($imgs.Count -gt 0) { $logo = [string]$imgs[0].Uri }
+                }
+                # XP-format / katalogda logosu olmayan urunler icin apps.microsoft.com sayfasindan logo yedegi
+                # / Fallback: scrape the apps.microsoft.com detail page for products missing from displaycatalog
+                if (-not $logo -and $kind -eq 'id' -and $key -match '^(?i)(?:9[A-Z0-9]{11}|XP[A-Z0-9]{12}|[A-Z0-9]{12})$') {
+                    try {
+                        $wc.Headers.Add('User-Agent','Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36')
+                        $html = $wc.DownloadString("https://apps.microsoft.com/detail/$key")
+                        $m = [regex]::Match($html, '"imageType"\s*:\s*"logo"[^{}]*?"url"\s*:\s*"([^"]+)"')
+                        if (-not $m.Success) { $m = [regex]::Match($html, '"url"\s*:\s*"([^"]+)"[^{}]*?"imageType"\s*:\s*"logo"') }
+                        if ($m.Success) { $logo = ($m.Groups[1].Value -replace '\\u0026','&' -replace '&amp;','&') }
+                    } catch {}
+                }
+                $storeAnswered = $true
+            } catch {
+                # Katalog hatası geçici sayılır (.none yazılmaz) ama paket yedeği yine denenir
             }
-            $imgs = @($lp0.Images | Where-Object { $_.ImagePurpose -eq 'Logo' -and $_.Uri } | Sort-Object { [Math]::Abs([int]$_.Width - 150) })
-            if ($imgs.Count -gt 0) { $logo = [string]$imgs[0].Uri }
         }
-        if (-not $logo) { [System.IO.File]::WriteAllBytes("$out.none", [byte[]]@()); return }
-        if ($logo.StartsWith('//')) { $logo = 'https:' + $logo }
-        $wc.DownloadFile($logo, "$out.tmp")
-        Move-Item -LiteralPath "$out.tmp" -Destination $out -Force
+
+        if ($logo) {
+            if ($logo.StartsWith('//')) { $logo = 'https:' + $logo }
+            $wc.DownloadFile($logo, "$out.tmp")
+            Move-Item -LiteralPath "$out.tmp" -Destination $out -Force
+            return
+        }
+
+        if ($storeAnswered -and -not (Test-Path -LiteralPath "$out.none")) {
+            [System.IO.File]::WriteAllBytes("$out.none", [byte[]]@())
+        }
+
+        # Store'da logo yok → paketin kendi manifest logosunu dene (çağıran yalnızca tekil .appx/.msix için URL verir)
+        if ($pkgUrl -match '^https?://') {
+            if (Save-ManifestLogo $pkgUrl $out) { return }
+            [System.IO.File]::WriteAllBytes("$out.mfnone", [byte[]]@())
+        }
     } catch {}
 }
 
@@ -9033,8 +15558,8 @@ function Add-WingetIconRequest($Item) {
     }
 
     # 6) Arayüzsüz sistem bileşeni / çalışma zamanı / sürücü / CLI aracı için resmi Windows sistem ikonu
-    if ($nmRaw -match '(?i)(Runtime|Redistributable|Driver|Framework|CLR Types|Web Deploy|VCLibs|VCRedist|DotNet|ODBC|SDK|Tools for Office|Launcher)' -or
-        $idRaw -match '(?i)(VCLibs|VCRedist|DotNet|msodbcsql|CLRTypes|VSTOR|WebDeploy|Runtime|Redist)') {
+    if ($nmRaw -match '(?i)(Runtime|Redistributable|Driver|Framework|CLR Types|Web Deploy|VCLibs|VCRedist|DotNet|ODBC|SDK|Tools for Office|Launcher|DirectX)' -or
+        $idRaw -match '(?i)(VCLibs|VCRedist|DotNet|msodbcsql|CLRTypes|VSTOR|WebDeploy|Runtime|Redist|DirectX)') {
         $msiExe = Join-Path $env:SystemRoot 'System32\msiexec.exe'
         if ([System.IO.File]::Exists($msiExe)) {
             Add-IconRequest $Item 'wg_sys_msi_pkg' 'win32' "$msiExe,0"
@@ -9088,15 +15613,38 @@ function Start-IconTimer {
                             }
                         }
                     } elseif (-not $img -and $r.Dir) {
-                        $lf = Find-LocalAppLogo $r.Dir
+                        # Yerel logo araması sonucu bellekte saklanır — her rescan'de
+                        # WindowsApps gibi yavaş dizinler tekrar taranmaz.
+                        # / Cache local logo lookups — rescans don't rescan slow dirs.
+                        if ($script:LocalLogoCache.ContainsKey($r.Dir)) {
+                            $lf = $script:LocalLogoCache[$r.Dir]
+                        } else {
+                            $lf = Find-LocalAppLogo $r.Dir
+                            $script:LocalLogoCache[$r.Dir] = $lf
+                        }
                         if ($lf) { $img = New-IconImage $lf }
                     }
                     if ($img) {
-                        $r.Item.Icon = $img
-                        Apply-CachedStoreTitle $r.Item $cache
+                        foreach ($it in $r.Items) {
+                            $it.IconLoading = $false
+                            $it.Icon = $img
+                            Apply-CachedStoreTitle $it $cache
+                        }
                         continue
                     }
-                    if ($r.Kind -and $r.Kind -notin @('win32','shell') -and -not $script:IconTried.ContainsKey($r.Key) -and -not (Test-Path -LiteralPath "$cache.none")) {
+                    # Paket dosyası URL'si (yalnızca tekil .appx/.msix): Store'da logosu olmayan framework
+                    # paketleri için manifest yedeği. Uygunluk DOSYA ADINA göre belirlenir; rg-adguard
+                    # indirme bağlantıları uzantısız GUID yollarıdır (.../files/<guid>?P1=...).
+                    # Eski ".none" işareti bu yedeği engellemez.
+                    # / Eligibility is decided by the package FILE NAME (download URLs are extension-less GUID paths).
+                    $pkgUrl = ''
+                    try {
+                        if ($r.Item -and $r.Item.Url -and ([string]$r.Item.FileName) -match '\.(?:appx|msix)$' -and ([string]$r.Item.Url) -match '^https?://') {
+                            $pkgUrl = [string]$r.Item.Url
+                        }
+                    } catch {}
+                    $canMfFallback = (-not [string]::IsNullOrEmpty($pkgUrl)) -and -not (Test-Path -LiteralPath "$cache.mfnone")
+                    if ($r.Kind -and $r.Kind -notin @('win32','shell') -and -not $script:IconTried.ContainsKey($r.Key) -and ((-not (Test-Path -LiteralPath "$cache.none")) -or $canMfFallback)) {
                         if ($script:IconNet.Count -ge 6) { $script:IconQueue.Enqueue($r); break }
                         $script:IconTried[$r.Key] = $true
                         if (-not $script:IconPool) {
@@ -9105,8 +15653,10 @@ function Start-IconTimer {
                         }
                         $ps = [System.Management.Automation.PowerShell]::Create()
                         $ps.RunspacePool = $script:IconPool
-                        [void]$ps.AddScript($script:IconNetScript).AddArgument($r.Key).AddArgument($r.Kind).AddArgument($cache)
-                        [void]$script:IconNet.Add(@{ PS = $ps; H = $ps.BeginInvoke(); Item = $r.Item; Cache = $cache })
+                        [void]$ps.AddScript($script:IconNetScript).AddArgument($r.Key).AddArgument($r.Kind).AddArgument($cache).AddArgument($pkgUrl)
+                        [void]$script:IconNet.Add(@{ PS = $ps; H = $ps.BeginInvoke(); Items = $r.Items; Key = $r.Key; Kind = $r.Kind; Dir = $r.Dir; Cache = $cache })
+                    } else {
+                        foreach ($it in $r.Items) { try { $it.IconLoading = $false } catch {} }
                     }
                 }
                 for ($i = $script:IconNet.Count - 1; $i -ge 0; $i--) {
@@ -9115,8 +15665,14 @@ function Start-IconTimer {
                         try { [void]$j.PS.EndInvoke($j.H) } catch {}
                         try { $j.PS.Dispose() } catch {}
                         $script:IconNet.RemoveAt($i)
-                        Apply-CachedStoreTitle $j.Item $j.Cache
-                        if (Test-Path -LiteralPath $j.Cache) { $im = New-IconImage $j.Cache; if ($im) { $j.Item.Icon = $im } }
+                        foreach ($it in $j.Items) {
+                            try { $it.IconLoading = $false } catch {}
+                            Apply-CachedStoreTitle $it $j.Cache
+                        }
+                        if (Test-Path -LiteralPath $j.Cache) {
+                            $im = New-IconImage $j.Cache
+                            if ($im) { foreach ($it in $j.Items) { $it.Icon = $im } }
+                        }
                     }
                 }
                 if ($script:IconQueue.Count -eq 0 -and $script:IconNet.Count -eq 0) { $script:IconTimer.Stop() }
@@ -9127,17 +15683,65 @@ function Start-IconTimer {
     if (-not $script:IconTimer.IsEnabled) { $script:IconTimer.Start() }
 }
 
-function Add-IconRequest($Item, [string]$Key, [string]$Kind, [string]$LocalDir) {
-    if (-not $Item -or $Item.Icon -or [string]::IsNullOrWhiteSpace($Key)) { return }
-    $script:IconQueue.Enqueue(@{ Item = $Item; Key = $Key; Kind = $Kind; Dir = $LocalDir })
+function Add-IconRequest($Item, [string]$Key, [string]$Kind, [string]$LocalDir, [switch]$ReplaceIcon) {
+    if (-not $Item -or [string]::IsNullOrWhiteSpace($Key) -or ($Item.Icon -and -not $ReplaceIcon)) { return }
+    try { $Item.IconLoading = $true } catch {}
+    # Aynı Store ID'yi paylaşan birden çok satır (örn. dil başına ayrı .exe)
+    # tek ağ isteğine bağlanır; sonuç tümüne uygulanır.
+    foreach ($q in $script:IconQueue) {
+        if ($q.Key -eq $Key -and $q.Kind -eq $Kind -and $q.Dir -eq $LocalDir) { $q.Items.Add($Item); return }
+    }
+    foreach ($jn in $script:IconNet) {
+        if ($jn.Key -eq $Key -and $jn.Kind -eq $Kind -and $jn.Dir -eq $LocalDir) { $jn.Items.Add($Item); return }
+    }
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    $items.Add($Item)
+    $script:IconQueue.Enqueue(@{ Item = $Item; Items = $items; Key = $Key; Kind = $Kind; Dir = $LocalDir })
     Start-IconTimer
 }
 
 function Import-InstalledApps {
     # ── Re-entrancy guard: önceki rescan henüz bitmediyse temiz şekilde durdur ──
     Stop-InstalledRescan -TimeoutMs 1500
+    # Kalıcı seçim geri yükleme: daha önce işaretlenen PFN'ler yeniden işaretlenir
+    $savedPfns = @{}
+    if ($script:AppSettings -and $script:AppSettings.InstalledCheckedPfns) {
+        foreach ($sp in @($script:AppSettings.InstalledCheckedPfns)) {
+            if (-not [string]::IsNullOrWhiteSpace($sp)) { $savedPfns[$sp] = $true }
+        }
+    }
     $script:InstalledApps = New-Object System.Collections.ObjectModel.ObservableCollection[object]
     $lvInstalled.ItemsSource = $script:InstalledApps
+    if ($cardsInstalled) {
+        $cardsInstalled.ItemsSource = $script:InstalledApps
+        if ($svCardsInstalled) {
+            $svCardsInstalled.Add_SizeChanged({ Update-CardsColumns $svCardsInstalled $cardsInstalled 195 })
+            Update-CardsColumns $svCardsInstalled $cardsInstalled 195
+        }
+        # Sol tık: kartı seçili/işaretsiz yap (CheckBox hariç — o kendi toggle'ını yapar)
+        $cardsInstalled.Add_PreviewMouseLeftButtonDown({
+            param($s, $e)
+            $cur = $e.OriginalSource
+            while ($cur) {
+                if ($cur -is [System.Windows.Controls.CheckBox] -or $cur -is [System.Windows.Controls.Primitives.ButtonBase]) { return }
+                try { $cur = [System.Windows.Media.VisualTreeHelper]::GetParent($cur) } catch { $cur = $null }
+            }
+            $b = Find-CardBorderAncestor $e.OriginalSource
+            $item = if ($b) { $b.Tag } else { $null }
+            if ($item -is [PackageItem]) { try { $item.IsChecked = -not $item.IsChecked } catch {} }
+            $e.Handled = $true
+        })
+        # Sağ tık: aynı bağlam menüsünü kart üzerinde aç
+        $cardsInstalled.Add_PreviewMouseRightButtonDown({
+            param($s, $e)
+            $b = Find-CardBorderAncestor $e.OriginalSource
+            if (-not $b) { return }
+            $script:CardCtxItem = $b.Tag
+            $menu = $lvInstalled.ContextMenu
+            if ($menu) { try { $menu.PlacementTarget = $b; $menu.IsOpen = $true } catch {} }
+            $e.Handled = $true
+        })
+    }
 
 
     $script:InstalledItemPropChanged = {
@@ -9145,6 +15749,9 @@ function Import-InstalledApps {
         if ($e.PropertyName -eq 'IsChecked') {
             if (Get-Command Update-InstalledActionButtons -ErrorAction SilentlyContinue) {
                 Update-InstalledActionButtons
+            }
+            if (Get-Command Update-SavedSelections -ErrorAction SilentlyContinue) {
+                Update-SavedSelections
             }
         }
     }
@@ -9163,12 +15770,15 @@ function Import-InstalledApps {
         if (Get-Command Update-InstalledActionButtons -ErrorAction SilentlyContinue) {
             Update-InstalledActionButtons
         }
+        if (Get-Command Update-SidebarBadges -ErrorAction SilentlyContinue) {
+            Update-SidebarBadges
+        }
     })
 
     if ($lblInstalledCount) { $lblInstalledCount.Text = (T 'StatusScanning') }
     if ($lblInstFetchStatus) { $lblInstFetchStatus.Text = "" }
 
-    $systemPkgPatterns = 'LanguageExperiencePack|LanguageFeatures|WinAppRuntime|WindowsAppRuntime|MicrosoftCorporationII\.WinAppRuntime|Microsoft\.SecHealthUI|Microsoft\.SecHealth|Windows\.CBSPreview|NcsiUwpApp|DesktopAppInstaller|Microsoft\.DesktopAppInstaller|Microsoft\.Copilot|Microsoft\.549981C3F5F10|Microsoft\.Windows\.Cortana|Microsoft\.Winget\.|Microsoft\.UI\.Xaml|Microsoft\.VCLibs|Microsoft\.NET\.Native|Microsoft\.DirectXRuntime|Microsoft\.Services\.Store|Microsoft\.AsyncTextService|Microsoft\.BioEnrollment|Microsoft\.CredDialogHost|Microsoft\.ECApp|Microsoft\.LockApp|Microsoft\.MicrosoftEdge\.Stable|Microsoft\.Windows\.Apprep|Microsoft\.Windows\.AssignedAccessLockApp|Microsoft\.Windows\.CallingShellApp|Microsoft\.Windows\.CapturePicker|Microsoft\.Windows\.CloudExperienceHost|Microsoft\.Windows\.ContentDeliveryManager|Microsoft\.Windows\.Holographic|Microsoft\.Windows\.NarratorQuickStart|Microsoft\.Windows\.OOBENetworkCaptivePortal|Microsoft\.Windows\.OOBENetworkConnectionFlow|Microsoft\.Windows\.ParentalControls|Microsoft\.Windows\.PeopleExperienceHost|Microsoft\.Windows\.PinningConfirmationDialog|Microsoft\.Windows\.PrintQueueActionCenter|Microsoft\.Windows\.SecHealthUI|Microsoft\.Windows\.ShellExperienceHost|Microsoft\.Windows\.StartMenuExperienceHost|Microsoft\.Windows\.XGpuEjectDialog|Microsoft\.XboxGameCallableUI|Windows\.CBSPreview|Windows\.PrintDialog'
+    $systemPkgPatterns = 'LanguageExperiencePack|LanguageFeatures|WinAppRuntime|WindowsAppRuntime|MicrosoftCorporationII\.WinAppRuntime|Microsoft\.SecHealthUI|Microsoft\.SecHealth|Windows\.CBSPreview|NcsiUwpApp|DesktopAppInstaller|Microsoft\.DesktopAppInstaller|Microsoft\.Copilot|Microsoft\.549981C3F5F10|Microsoft\.Windows\.Cortana|Microsoft\.Winget\.|Microsoft\.UI\.Xaml|Microsoft\.VCLibs|Microsoft\.NET\.Native|Microsoft\.NET\.CoreRuntime|Microsoft\.DirectXRuntime|Microsoft\.Services\.Store|Microsoft\.Media\.PlayReadyClient|Microsoft\.Advertising\.Xaml|Microsoft\.WinJS\.|Microsoft\.AsyncTextService|Microsoft\.BioEnrollment|Microsoft\.CredDialogHost|Microsoft\.ECApp|Microsoft\.LockApp|Microsoft\.MicrosoftEdge\.Stable|Microsoft\.Windows\.Apprep|Microsoft\.Windows\.AssignedAccessLockApp|Microsoft\.Windows\.CallingShellApp|Microsoft\.Windows\.CapturePicker|Microsoft\.Windows\.CloudExperienceHost|Microsoft\.Windows\.ContentDeliveryManager|Microsoft\.Windows\.Holographic|Microsoft\.Windows\.NarratorQuickStart|Microsoft\.Windows\.OOBENetworkCaptivePortal|Microsoft\.Windows\.OOBENetworkConnectionFlow|Microsoft\.Windows\.ParentalControls|Microsoft\.Windows\.PeopleExperienceHost|Microsoft\.Windows\.PinningConfirmationDialog|Microsoft\.Windows\.PrintQueueActionCenter|Microsoft\.Windows\.SecHealthUI|Microsoft\.Windows\.ShellExperienceHost|Microsoft\.Windows\.StartMenuExperienceHost|Microsoft\.Windows\.XGpuEjectDialog|Microsoft\.XboxGameCallableUI|Windows\.CBSPreview|Windows\.PrintDialog'
 
     # ── Eski → Yeni paket adı eşleme tablosu (alias haritası) ─────────────────
     # Windows'ta gömülü gelen eski adlı uygulamalar yeni adla güncellenemez.
@@ -9255,21 +15865,24 @@ function Import-InstalledApps {
         $wantAllUsers = (-not $radCurrentUser -or -not $radCurrentUser.IsChecked)
         $mainPkgs   = @()
         $bundlePkgs = @()
+        # Framework paketler (Microsoft Engagement Framework, VCLibs, WinAppRuntime vb.)
+        # normalde elenir; "Sistem uygulamalarını göster" acikken listeye dahil edilir.
+        # / Framework packages are excluded by default; included when "Show system apps" is on.
         if ($wantAllUsers) {
             $mainPkgs = @(Get-AppxPackage -AllUsers -PackageTypeFilter Main -ErrorAction SilentlyContinue | Where-Object {
-                $_.IsFramework -eq $false -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
+                (-not $_.IsFramework -or $showSystem) -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
             })
             $bundlePkgs = @(Get-AppxPackage -AllUsers -PackageTypeFilter Bundle -ErrorAction SilentlyContinue | Where-Object {
-                $_.IsFramework -eq $false -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
+                (-not $_.IsFramework -or $showSystem) -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
             })
         }
         # Fallback to current user if radCurrentUser selected OR non-admin -AllUsers returned 0 apps
         if (-not $wantAllUsers -or ($mainPkgs.Count -eq 0 -and $bundlePkgs.Count -eq 0)) {
             $mainPkgs = @(Get-AppxPackage -PackageTypeFilter Main -ErrorAction SilentlyContinue | Where-Object {
-                $_.IsFramework -eq $false -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
+                (-not $_.IsFramework -or $showSystem) -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
             })
             $bundlePkgs = @(Get-AppxPackage -PackageTypeFilter Bundle -ErrorAction SilentlyContinue | Where-Object {
-                $_.IsFramework -eq $false -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
+                (-not $_.IsFramework -or $showSystem) -and -not [string]::IsNullOrWhiteSpace($_.PackageFamilyName)
             })
         }
 
@@ -9415,18 +16028,24 @@ function Import-InstalledApps {
                 Set-StatusBadge $item (T 'BadgeChecking') '#27272A' '#A1A1AA'
                 $item.RowFg = Get-PrimaryFgBrush
             }
-            $item.IsChecked = $false
+            $item.IsChecked = $savedPfns.ContainsKey($app.PackageFamilyName)
             $item.IconHint = $app.InstallLocation
             $script:InstalledApps.Add($item)
-            Add-IconRequest $item $app.PackageFamilyName 'pfn' $app.InstallLocation
+            # Sistem satırları 'N/A' gösterir — WindowsApps altındaki pahalı yerel
+            # ikon aramasını atla; aksi halde ikon kuyruğu UI thread'ini doyurur.
+            # / Skip icon lookup for system rows: 'N/A' rows don't need icons, and
+            # scanning WindowsApps dirs starves the UI thread during rescan.
+            if (-not $app.IsSystem) {
+                Add-IconRequest $item $app.PackageFamilyName 'pfn' $app.InstallLocation
+            } elseif ((Get-Command Test-IsDependency -ErrorAction SilentlyContinue) -and (Test-IsDependency $app.PackageFamilyName) -and (Get-Command Get-DependencyBadgeIcon -ErrorAction SilentlyContinue)) {
+                $item.Icon = Get-DependencyBadgeIcon $app.PackageFamilyName
+            }
         }
 
         if ($lblInstalledCount) {
             $lblInstalledCount.Text = ((T 'StatusAppsFound') -f $apps.Count)
         }
-        if ($lblInstFetchStatus) {
-            $lblInstFetchStatus.Text = ((T 'StatusInstFound') -f $apps.Count)
-        }
+        Set-Status ((T 'StatusInstFound') -f $apps.Count)
         Start-InstSpinner
 
         # Mağaza sürümlerini arka planda al (paralel çalışma alanları) / Fetch store versions in background (parallel runspaces)
@@ -9440,8 +16059,9 @@ function Import-InstalledApps {
         $script:instStoreDict = [System.Collections.Concurrent.ConcurrentDictionary[string,string]]::new()
         $script:instStoreRing = $ring
 
-        # RunspacePool - 4 paralel istek (aşırı yüklenmeyi önlemek için) / 4 parallel requests (to prevent overload)
-        $poolMax = [Math]::Min($apps.Count, 4)
+        # RunspacePool - 3 paralel istek (rg-adguard ban riskini azaltmak için düşürüldü)
+        # / 3 parallel requests (reduced to lower rg-adguard ban risk)
+        $poolMax = [Math]::Min($apps.Count, 3)
         if ($poolMax -lt 1) { $poolMax = 1 }
         $script:instStorePool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, $poolMax)
         $script:instStorePool.Open()
@@ -9462,7 +16082,16 @@ function Import-InstalledApps {
             [void]$ps.AddScript({
                 param($pfn, $ring, $sharedDict, $installedArch, $installedVerStr, $aliasMap, $canonicalPfnMap)
                 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+                [System.Net.ServicePointManager]::DefaultConnectionLimit = 64
                 try {
+                    # Devre kesici: sunucu bizi engellediyse (403) kalan istekleri anında atla
+                    # / Circuit breaker: once the server blocks us (403), skip all remaining requests
+                    if ($sharedDict.ContainsKey('__BLOCKED__')) { $sharedDict[$pfn] = 'N/A'; return }
+                    # Ardışık hata sayacı: sunucu yanıt vermiyorsa (timeout vb.) kalanları erken bırak
+                    # / Consecutive failure counter: bail early when the server stops responding
+                    $fs = [string]::Empty
+                    if ($sharedDict.TryGetValue('__FAILS__', [ref]$fs) -and $fs -and [int]$fs -ge 12) { $sharedDict[$pfn] = 'N/A'; return }
+
                     # PFN'den temel adı çıkar / Extract baseName from PFN
                     $pfnParts = $pfn -split '_'
                     $baseName = if ($pfnParts.Count -ge 1) { $pfnParts[0] } else { $pfn }
@@ -9526,9 +16155,12 @@ function Import-InstalledApps {
                     $bb   = [System.Text.Encoding]::UTF8.GetBytes($body)
                     
                     $html = $null
-                    $retryCount = 3
+                    $retryCount = 2
                     for ($i = 0; $i -lt $retryCount; $i++) {
                         try {
+                            # İstekleri belirgin şekilde dağıt — rg-adguard 403/IP-ban riskini azaltır
+                            # / Spread requests noticeably — reduces rg-adguard 403/IP-ban risk
+                            Start-Sleep -Milliseconds (Get-Random -Minimum 500 -Maximum 1500)
                             $req  = [System.Net.HttpWebRequest]::Create('https://store.rg-adguard.net/api/GetFiles')
                             $req.Method      = 'POST'
                             $req.ContentType = 'application/x-www-form-urlencoded'
@@ -9545,6 +16177,14 @@ function Import-InstalledApps {
 
                             if ($html) { break }
                         } catch {
+                            # 403 = IP engeli: tekrar denemek anlamsız, devreyi kapat ve çık
+                            # / 403 = IP ban: retrying is pointless — trip the breaker and bail
+                            $ex = $_.Exception; $blocked = $false
+                            while ($ex) {
+                                if ($ex -is [System.Net.WebException] -and $ex.Response -and $ex.Response.StatusCode -eq [System.Net.HttpStatusCode]::Forbidden) { $blocked = $true; break }
+                                $ex = $ex.InnerException
+                            }
+                            if ($blocked) { $sharedDict['__BLOCKED__'] = '1'; throw }
                             if ($i -eq ($retryCount - 1)) { throw }
                             Start-Sleep -Milliseconds (Get-Random -Minimum 1000 -Maximum 2000)
                         }
@@ -9612,26 +16252,22 @@ function Import-InstalledApps {
                         $legacy = @($pool | Where-Object { $_.Version.Major -ge 2000 })
                         if ($modern.Count -eq 0) { return $legacy }
                         if ($legacy.Count -eq 0) { return $modern }
-                        if ($modern.Count -gt $legacy.Count) { return $modern }
-                        if ($legacy.Count -gt $modern.Count) { return $legacy }
-                        # Eşit sayıda — legacy en yüksek major>=2024 ise legacy seç
+                        $modernMsix = @($modern | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+                        $legacyMsix = @($legacy | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+                        if ($modernMsix -and -not $legacyMsix) { return $modern }
+                        if ($legacyMsix -and -not $modernMsix) { return $legacy }
+                        $modernBundle = @($modern | Where-Object { $_.IsBundle }).Count -gt 0
+                        $legacyBundle = @($legacy | Where-Object { $_.IsBundle }).Count -gt 0
+                        if ($modernBundle -and -not $legacyBundle) { return $modern }
+                        if ($legacyBundle -and -not $modernBundle) { return $legacy }
                         $legacyTopMajor = ($legacy | Sort-Object Version -Descending | Select-Object -First 1).Version.Major
                         if ($legacyTopMajor -ge 2024) { return $legacy }
                         return $modern
                     }
 
                     if ($bundlesOnly.Count -gt 0) {
-                        # İç paket versiyonları kümesi
-                        $innerVerSet = @($nonBundles | ForEach-Object { $_.Version }) | Select-Object -Unique
-
-                        # İç paket versiyonuyla eşleşen bundle'lar (2016.x gibi eski schema'ları eler)
-                        $matchedBundles = @($bundlesOnly | Where-Object { $innerVerSet -contains $_.Version })
-
-                        # Eşleşen yoksa tüm bundle'ları kullan (sadece bundle olan paketler)
-                        $anchorPool = if ($matchedBundles.Count -gt 0) { $matchedBundles } else { $bundlesOnly }
-
-                        # Aktif şemayı seç (BingWeather→modern, 3DViewer→legacy vs.)
-                        $anchorPool = & $pickActiveSchema $anchorPool
+                        # Aktif şemayı tüm bundle havuzu üzerinden seç (msixbundle varsa eski appxbundle serisini eler)
+                        $anchorPool = & $pickActiveSchema $bundlesOnly
 
                         # En yüksek versiyonlu bundle'ı seç
                         $topBundle = $anchorPool | Sort-Object Version -Descending | Select-Object -First 1
@@ -9672,10 +16308,17 @@ function Import-InstalledApps {
 
                     if ($best) {
                         $sharedDict[$pfn] = $best.VerStr
+                        $sharedDict['__FAILS__'] = '0'
                     } else {
                         $sharedDict[$pfn] = 'N/A'
                     }
                 } catch {
+                    try {
+                        $fs2 = [string]::Empty
+                        $n = 0
+                        if ($sharedDict.TryGetValue('__FAILS__', [ref]$fs2) -and $fs2) { $n = [int]$fs2 }
+                        $sharedDict['__FAILS__'] = [string]($n + 1)
+                    } catch {}
                     $sharedDict[$pfn] = 'N/A'
                 }
             })
@@ -9706,16 +16349,23 @@ function Import-InstalledApps {
         $script:instStoreTimer = New-Object System.Windows.Threading.DispatcherTimer
         $script:instStoreTimer.Interval = [TimeSpan]::FromMilliseconds(300)
         $script:instStoreTimer.Add_Tick({
+          try {
             # İptal kontrolü / Cancel check
             if ($script:cancelRescan) {
                 $script:instStoreTimer.Stop()
                 if ($lblInstFetchStatus) {
                     $lblInstFetchStatus.Text = (T 'BtnCancelling')
                 }
-                foreach ($rs in @($script:instStoreRunspaces)) {
+                $leftoverRs = @($script:instStoreRunspaces)
+                foreach ($rs in $leftoverRs) {
                     try { $rs.PS.BeginStop($null, $null) } catch {}
                 }
                 $script:instStoreRunspaces.Clear()
+                if ($leftoverRs.Count -gt 0) {
+                    [System.Threading.Tasks.Task]::Run([System.Action]{
+                        foreach ($lr in $leftoverRs) { try { $lr.PS.Dispose() } catch {} }
+                    }) | Out-Null
+                }
                 $poolToDispose = $script:instStorePool
                 $script:instStorePool = $null
                 if ($poolToDispose) {
@@ -9729,6 +16379,7 @@ function Import-InstalledApps {
                 }
                 Stop-InstSpinner
                 Hide-Cancel -OpKey 'rescan'
+                $script:_restoreCheckedPfns = $null
                 Apply-InstalledFilter
                 return
             }
@@ -9841,13 +16492,62 @@ function Import-InstalledApps {
                 if ($lblInstFetchStatus) {
                     $lblInstFetchStatus.Text = ((T 'StatusDoneSummary') -f $okCount, $updateCount, $naCount)
                 }
+                Set-Status ((T 'StatusCheckComplete') -f $updateCount)
                 Hide-Cancel -OpKey 'rescan'
                 Apply-InstalledFilter
+
+                # Otomatik retry öncesi kaydedilen seçimleri geri yükle
+                if ($script:_restoreCheckedPfns) {
+                    foreach ($it in $script:InstalledApps) {
+                        if ($script:_restoreCheckedPfns.ContainsKey([string]$it.Url)) { $it.IsChecked = $true }
+                    }
+                    $script:_restoreCheckedPfns = $null
+                }
+
+                # Sunucu engeli (403) sonrası eksik kalanları otomatik tekrar dene
+                # / Auto-retry missing PFNs after a server block (403)
+                $wasBlocked = [bool]($script:instStoreDict -and $script:instStoreDict.ContainsKey('__BLOCKED__'))
+                if ($wasBlocked) {
+                    $script:StoreBlockStrikes = [int]$script:StoreBlockStrikes + 1
+                } else {
+                    $script:StoreBlockStrikes = 0
+                    if ($script:_storeRetryTmr) { try { $script:_storeRetryTmr.Stop() } catch {} ; $script:_storeRetryTmr = $null }
+                }
+                if ($wasBlocked -and $script:StoreBlockStrikes -le 3) {
+                    if (-not $script:_storeRetryTmr) {
+                        $script:_storeRetryTmr = New-Object System.Windows.Threading.DispatcherTimer
+                        $script:_storeRetryTmr.Interval = [TimeSpan]::FromSeconds(120)
+                        $script:_storeRetryTmr.Add_Tick({
+                            try { $script:_storeRetryTmr.Stop() } catch {}
+                            $script:_storeRetryTmr = $null
+                            if ($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0) { return }
+                            # Elle/otomatik işaretli seçimleri koru — tarama sonrası geri yüklenir
+                            $script:_restoreCheckedPfns = @{}
+                            foreach ($it in $script:InstalledApps) {
+                                if ($it.IsChecked) { $script:_restoreCheckedPfns[[string]$it.Url] = $true }
+                            }
+                            try { Import-InstalledApps } catch {}
+                        })
+                    }
+                    $script:_storeRetryTmr.Start()
+                }
             }
+          } catch {
+            # Tick içinde hata → sessiz donma yerine durumu göster
+            try { $script:instStoreTimer.Stop() } catch {}
+            if ($lblInstFetchStatus) { $lblInstFetchStatus.Text = "Error: $($_.Exception.Message)" }
+          }
         })
         $script:instStoreTimer.Start()
 
     } catch {
+        # Tarama herhangi bir noktada patlarsa UI "taranıyor" durumunda kalmasın
+        # / If the scan throws anywhere, never leave the UI stuck in "scanning" state
+        try { Stop-InstalledRescan -TimeoutMs 800 } catch {}
+        try { Stop-InstSpinner } catch {}
+        try { Hide-TabProgress -Tab Installed } catch {}
+        try { Hide-Cancel -OpKey 'rescan' } catch {}
+        try { Apply-InstalledFilter } catch {}
         Set-Status "Error: $($_.Exception.Message)"
         if ($lblInstalledCount) { $lblInstalledCount.Text = "Error scanning apps" }
     }
@@ -9954,6 +16654,10 @@ if ($btnDlOpenFolder) {
 }
 if ($btnDlCleanPart) {
     $btnDlCleanPart.Add_Click({
+        if ($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0) {
+            Set-Status (T 'DlClearBusy')
+            return
+        }
         $roots = @()
         if (-not [string]::IsNullOrWhiteSpace($script:DownloadFolder) -and (Test-Path $script:DownloadFolder)) { $roots += $script:DownloadFolder }
         $desktopDl = Join-Path ([Environment]::GetFolderPath('Desktop')) 'StoreDownload'
@@ -9979,6 +16683,48 @@ if ($btnDlCleanPart) {
         $msg = if ($removed -gt 0) { (T 'DlCleanPartDone') -f $removed } else { (T 'DlCleanPartNone') }
         Set-Status $msg
         Add-SessionLog 'INFO' $msg
+    })
+}
+if ($btnDlClear) {
+    $btnDlClear.Add_Click({
+        if ($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0) {
+            Set-Status (T 'DlClearBusy')
+            return
+        }
+        # Liste hangi dosyaları gosterse de indirme kokundeki TUM dosyalari temizle
+        # (.eappx/.emsix BlockMap, .part, .zip, .xml gibi listeye girmeyen artiklar dahil)
+        $roots = @()
+        if (-not [string]::IsNullOrWhiteSpace($script:DownloadFolder) -and (Test-Path $script:DownloadFolder)) { $roots += $script:DownloadFolder }
+        $desktopDl = Join-Path ([Environment]::GetFolderPath('Desktop')) 'StoreDownload'
+        if ((Test-Path $desktopDl) -and $desktopDl -ne $script:DownloadFolder) { $roots += $desktopDl }
+        if ($roots.Count -eq 0) {
+            Set-Status (T 'DlClearEmpty')
+            return
+        }
+        $files = @($roots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Force -ErrorAction SilentlyContinue })
+        if ($files.Count -eq 0) {
+            Set-Status (T 'DlClearEmpty')
+            return
+        }
+        $ans = Show-CustomMessageBox -Title (T 'DlClearTitle') -Icon Warning -Buttons YesNo `
+            -Message ((T 'DlClearMsg') -f $files.Count)
+        if ($ans -ne 'Yes') { return }
+        $removed = 0; $failed = 0
+        foreach ($f in $files) {
+            try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch { $failed++ }
+        }
+        # Bosalan alt klasorleri kaldir
+        foreach ($r in $roots) {
+            try {
+                Get-ChildItem -LiteralPath $r -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+                    Sort-Object { $_.FullName.Length } -Descending |
+                    ForEach-Object { try { if (-not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } } catch {} }
+            } catch {}
+        }
+        $msg = if ($removed -gt 0) { (T 'DlCleared') -f $removed } else { (T 'DlClearEmpty') }
+        Set-Status $msg
+        Add-SessionLog 'INFO' $msg
+        Import-DownloadedFiles
     })
 }
 if ($btnLogCopy) {
@@ -10511,9 +17257,9 @@ if ($lvInstalled) {
     })
     if ($lvInstalled.ContextMenu) {
         $lvInstalled.ContextMenu.Add_Opened({
-            $target = $lvInstalled.SelectedItem
+            $target = Get-InstalledCtxTarget
             if (-not $target) { $lvInstalled.ContextMenu.IsOpen = $false; return }
-            $isBusy = [bool]($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('rescan') -or $script:ActiveOpKeys.Contains('uninstall') -or $script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install')))
+            $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
             $canUpd = (Test-IsAppUpdatable $target)
             if ($ctxInstUpdateOne) {
                 $ctxInstUpdateOne.Visibility = if ($canUpd) { 'Visible' } else { 'Collapsed' }
@@ -10815,7 +17561,7 @@ function Uninstall-StoreApp {
 # ─── Bağlam menüsü: Bu Uygulamayı Güncelle ──────────────────────────────
 if ($ctxInstUpdateOne) {
     $ctxInstUpdateOne.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if (-not $target -or -not (Test-IsAppUpdatable $target)) { return }
         Start-UpdateQueueForApps -Apps @($target)
     })
@@ -10824,7 +17570,7 @@ if ($ctxInstUpdateOne) {
 # ─── Bağlam menüsü: Kaldır / Context menu: Uninstall ─────────────────────
 if ($ctxInstUninstall) {
     $ctxInstUninstall.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if (-not $target) { return }
         if ($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('rescan') -or $script:ActiveOpKeys.Contains('uninstall'))) { return }
 
@@ -10873,7 +17619,7 @@ if ($ctxInstUninstall) {
 
 if ($ctxInstHideApp) {
     $ctxInstHideApp.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if (-not $target) { return }
         $pfn = $target.Url
         if ([string]::IsNullOrWhiteSpace($pfn)) { return }
@@ -10891,6 +17637,23 @@ if ($ctxInstHideApp) {
 
 # ─── Seçilenleri Kaldır / Uninstall Selected (non-blocking, cancellable batch!) ───────
 if ($btnUninstallSelected) {
+    $btnInstViewToggle.Add_Click({ Set-AppsViewMode -Grid (-not $script:AppsGridView) })
+
+    # Easter egg: sol üst logo kartına 2 sn içinde 5 hızlı tık → sürpriz
+    $script:_logoClicks = 0
+    $script:_logoLastClick = [DateTime]::MinValue
+    if ($brandCard) {
+        $brandCard.Add_PreviewMouseLeftButtonDown({
+            $now = Get-Date
+            if (($now - $script:_logoLastClick).TotalSeconds -gt 2) { $script:_logoClicks = 0 }
+            $script:_logoLastClick = $now
+            $script:_logoClicks++
+            if ($script:_logoClicks -ge 5) {
+                $script:_logoClicks = 0
+                Show-EasterEgg
+            }
+        })
+    }
     $btnUninstallSelected.Add_Click({
         if ($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('rescan') -or $script:ActiveOpKeys.Contains('uninstall'))) { return }
         $ignoredHidden = if ($script:AppSettings -and $script:AppSettings.InstalledIgnoredApps) { @($script:AppSettings.InstalledIgnoredApps) } else { @() }
@@ -11012,7 +17775,7 @@ if ($btnUninstallSelected) {
 # ─── Bağlam menüsü: Kopyalama & Yardımcılar ─────────────────────────────────────
 if ($ctxInstCopyPfn) {
     $ctxInstCopyPfn.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if ($target -and $target.Url) {
             try {
                 [System.Windows.Clipboard]::SetText($target.Url)
@@ -11023,7 +17786,7 @@ if ($ctxInstCopyPfn) {
 }
 if ($ctxInstCopyName) {
     $ctxInstCopyName.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if ($target -and $target.FileName) {
             try {
                 [System.Windows.Clipboard]::SetText($target.FileName)
@@ -11034,7 +17797,7 @@ if ($ctxInstCopyName) {
 }
 if ($ctxInstCopyVer) {
     $ctxInstCopyVer.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if ($target -and $target.Version) {
             try {
                 [System.Windows.Clipboard]::SetText($target.Version)
@@ -11045,7 +17808,7 @@ if ($ctxInstCopyVer) {
 }
 if ($ctxInstCopyStoreVer) {
     $ctxInstCopyStoreVer.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if ($target -and $target.SizeText -and $target.SizeText -notin @('-','N/A','...')) {
             try {
                 [System.Windows.Clipboard]::SetText($target.SizeText)
@@ -11056,7 +17819,7 @@ if ($ctxInstCopyStoreVer) {
 }
 if ($ctxInstToggleCheck) {
     $ctxInstToggleCheck.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if ($target) {
             $target.IsChecked = -not ([bool]$target.IsChecked)
             Update-InstalledActionButtons
@@ -11065,7 +17828,7 @@ if ($ctxInstToggleCheck) {
 }
 if ($ctxInstOpenStore) {
     $ctxInstOpenStore.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if (-not $target) { return }
         $pfn  = $target.Url
         $name = $target.FileName
@@ -11081,7 +17844,7 @@ if ($ctxInstOpenStore) {
 
 if ($ctxInstOpenFolder) {
     $ctxInstOpenFolder.Add_Click({
-        $target = $lvInstalled.SelectedItem
+        $target = Get-InstalledCtxTarget
         if (-not $target) { return }
         try {
             $pfn = [string]$target.Url
@@ -11243,11 +18006,17 @@ function Stop-SettingsWingetCheck {
 
 function Stop-SettingsWingetTasks {
     Stop-SettingsWingetCheck
+    if ($script:ActiveOpKeys) { [void]$script:ActiveOpKeys.Remove('wingetself') }
+    if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
     try {
         if ($script:_wgUpdPollTmr) { $script:_wgUpdPollTmr.Stop(); $script:_wgUpdPollTmr = $null }
         if ($script:_wgUpdPS2) { try { $script:_wgUpdPS2.BeginStop($null, $null) } catch {}; try { $script:_wgUpdPS2.Dispose() } catch {}; $script:_wgUpdPS2 = $null }
         if ($script:_wgUpdRS2) { try { $script:_wgUpdRS2.Close(); $script:_wgUpdRS2.Dispose() } catch {}; $script:_wgUpdRS2 = $null }
         if ($script:_wgLogFile -and (Test-Path $script:_wgLogFile)) { Remove-Item $script:_wgLogFile -Force -ErrorAction SilentlyContinue }
+        if ($script:_wgRepPollTmr) { $script:_wgRepPollTmr.Stop(); $script:_wgRepPollTmr = $null }
+        if ($script:_wgRepPS) { try { $script:_wgRepPS.BeginStop($null, $null) } catch {}; try { $script:_wgRepPS.Dispose() } catch {}; $script:_wgRepPS = $null }
+        if ($script:_wgRepRS) { try { $script:_wgRepRS.Close(); $script:_wgRepRS.Dispose() } catch {}; $script:_wgRepRS = $null }
+        if ($script:_wgRepLogFile -and (Test-Path $script:_wgRepLogFile)) { Remove-Item $script:_wgRepLogFile -Force -ErrorAction SilentlyContinue }
     } catch {}
 }
 
@@ -11260,7 +18029,22 @@ function Invoke-SettingsWingetVersionCheck {
     $script:_wgVerRS.Open()
     $script:_wgVerPS = [System.Management.Automation.PowerShell]::Create()
     $script:_wgVerPS.Runspace = $script:_wgVerRS
-    [void]$script:_wgVerPS.AddScript({ (winget --version 2>&1) -join '' })
+    [void]$script:_wgVerPS.AddScript({
+        # winget PATH'te yoksa WindowsApps yolunu dene (kullanici PATH'i bozuk olabilir)
+        $wp = $null
+        $cmd = Get-Command winget -ErrorAction SilentlyContinue
+        if ($cmd) { $wp = $cmd.Source }
+        if (-not $wp) {
+            $wa = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
+            if (Test-Path $wa) { $wp = $wa }
+        }
+        if (-not $wp) {
+            $pkg = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($pkg) { $cand = Join-Path $pkg.InstallLocation 'winget.exe'; if (Test-Path $cand) { $wp = $cand } }
+        }
+        if ($wp) { try { $env:PATH = "$env:LOCALAPPDATA\Microsoft\WindowsApps;$env:PATH" } catch {} }
+        if ($wp) { ( & $wp --version 2>&1 ) -join '' } else { 'winget not found' }
+    })
     $script:_wgVerHandle = $script:_wgVerPS.BeginInvoke()
     $script:_wgVerPollTmr = New-Object System.Windows.Threading.DispatcherTimer
     $script:_wgVerPollTmr.Interval = [TimeSpan]::FromMilliseconds(200)
@@ -11271,9 +18055,11 @@ function Invoke-SettingsWingetVersionCheck {
             $v = $script:_wgVerPS.EndInvoke($script:_wgVerHandle) | Select-Object -First 1
             $script:_wgVerPS.Dispose(); $script:_wgVerRS.Close(); $script:_wgVerRS.Dispose()
             $script:_wgVerPS = $null; $script:_wgVerRS = $null
+            $verOk = ($v -match 'v[\d.]+')
             if ($lblWingetVersionVal) {
-                $lblWingetVersionVal.Text = if ($v -match 'v[\d.]+') { $v.Trim() } else { (T 'SetWingetNotFound') }
+                $lblWingetVersionVal.Text = if ($verOk) { $v.Trim() } else { (T 'SetWingetNotFound') }
             }
+            if (-not $verOk) { Request-WingetAutoRepair }
         } catch {
             if ($lblWingetVersionVal) { $lblWingetVersionVal.Text = (T 'SetWingetError') }
         } finally {
@@ -11283,10 +18069,222 @@ function Invoke-SettingsWingetVersionCheck {
     $script:_wgVerPollTmr.Start()
 }
 
+# ── Winget Otomatik Onarım / Auto-Repair tetikleyici ────────────────────
+# Ayalama: oturumda en fazla 1 kez; ancak onarım bu oturumda hiç
+# tamamlanmadıysa ve arka planda onarım çalışmıyorsa tetiklenir.
+$script:_wgAutoRepairTried = $false
+$script:_wgRepCompleted    = $false
+
+function Request-WingetAutoRepair {
+    if ($script:_wgAutoRepairTried) { return }
+    if ($script:_wgRepCompleted)    { return }
+    if (-not ($script:AppSettings -and $script:AppSettings.AutoRepairWinget -eq $true)) { return }
+    if ($script:_wgRepHandle -and -not $script:_wgRepHandle.IsCompleted) { return }
+    if (-not $btnRepairWinget) { return }
+    $script:_wgAutoRepairTried = $true
+    try {
+        $btnRepairWinget.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    } catch {}
+}
+
+# ── Uygulama Güncelleme Denetimi / App Self-Update ─────────────────────
+$script:UpdateRepo        = 'gglemas/Microsoft_Store_App_Manager'
+$script:UpdateChecked     = $false
+$script:AppUpdateInfo     = $null      # @{ Version; Tag; HtmlUrl; AssetName; AssetUrl } veya @{ Failed; Error }
+$script:UpdateDownloading = $false
+$script:PendingUpdateTag  = $null      # indirilen ve onay bekleyen sürüm etiketi
+
+function Update-AppUpdateCardState {
+    # Ayarlar'daki "Update Checks" anahtarını checkbox + butonlara yansıt
+    # / Reflect the Settings "Update Checks" toggle onto checkbox + buttons
+    $enabled = -not ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false)
+    if ($chkUpdateChecks -and [bool]$chkUpdateChecks.IsChecked -ne $enabled) {
+        $chkUpdateChecks.IsChecked = $enabled
+    }
+    if (Get-Command Update-AppUpdateStatusText -ErrorAction SilentlyContinue) { Update-AppUpdateStatusText }
+    $anyBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
+    if ($btnCheckUpdate) { $btnCheckUpdate.IsEnabled = ($enabled -and -not $anyBusy) }
+}
+
+function Update-AppUpdateStatusText {
+    if (-not $lblUpdateStatus) { return }
+    if ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false) {
+        $lblUpdateStatus.Text = (T 'UpdateStatusDisabled')
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Collapsed'; $btnApplyUpdate.IsEnabled = $false }
+        if ($btnCheckUpdate) { $btnCheckUpdate.IsEnabled = $false }
+        return
+    }
+    if ($script:UpdateDownloading) { return }
+    $cur = [Version]$script:AppVersion
+    if (-not $script:UpdateChecked) {
+        $lblUpdateStatus.Text = (T 'UpdateStatusIdle') -f $script:AppVersion
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Collapsed' }
+        return
+    }
+    $info = $script:AppUpdateInfo
+    $hasNew = ($info -and -not $info.Failed -and $info.Version -gt $cur)
+    if ($hasNew) {
+        if ($script:PendingUpdateTag -eq $info.Tag) {
+            $lblUpdateStatus.Text = (T 'UpdateStatusReady') -f $info.Tag
+        } else {
+            $lblUpdateStatus.Text = (T 'UpdateStatusNew') -f $info.Tag
+        }
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'SuccessFg') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Visible' }
+    } elseif ($info -and $info.NoRelease) {
+        $lblUpdateStatus.Text = (T 'UpdateStatusNoRelease')
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Collapsed' }
+    } elseif ($info -and $info.Failed) {
+        $lblUpdateStatus.Text = (T 'UpdateStatusFailed') -f ([string]$info.Error)
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'WarningFg') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Collapsed' }
+    } else {
+        $lblUpdateStatus.Text = (T 'UpdateStatusLatest') -f $script:AppVersion
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+        if ($btnApplyUpdate) { $btnApplyUpdate.Visibility = 'Collapsed' }
+    }
+}
+
+function Invoke-AppUpdateCheck {
+    if ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false) {
+        if (Get-Command Update-AppUpdateCardState -ErrorAction SilentlyContinue) { Update-AppUpdateCardState }
+        return
+    }
+    if ($btnCheckUpdate) { $btnCheckUpdate.IsEnabled = $false }
+    if ($lblUpdateStatus) {
+        $lblUpdateStatus.Text = (T 'UpdateStatusChecking')
+        try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+    }
+    if ($script:_appUpdPollTmr) { try { $script:_appUpdPollTmr.Stop() } catch {} }
+
+    $script:_appUpdRS = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $script:_appUpdRS.Open()
+    $script:_appUpdPS = [System.Management.Automation.PowerShell]::Create()
+    $script:_appUpdPS.Runspace = $script:_appUpdRS
+    [void]$script:_appUpdPS.AddScript({
+        param($repo)
+        try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" `
+                -Headers @{ 'User-Agent' = 'MSAM-Updater'; 'Accept' = 'application/vnd.github+json' } `
+                -TimeoutSec 20
+            $tag    = [string]$rel.tag_name
+            $verStr = $tag -replace '^v', ''
+            $v = $null
+            if (-not [Version]::TryParse($verStr, [ref]$v)) { return $null }
+            $asset = @($rel.assets | Where-Object { $_.name -like '*.cmd' } | Select-Object -First 1)
+            if (-not $asset) { $asset = @($rel.assets | Select-Object -First 1) }
+            if (-not $asset) { return $null }
+            return [PSCustomObject]@{
+                Version    = $v
+                Tag        = $tag
+                HtmlUrl    = [string]$rel.html_url
+                AssetName  = [string]$asset.name
+                AssetUrl   = [string]$asset.browser_download_url
+            }
+        } catch {
+            $code = $null
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            if ($code -eq 404) { return [PSCustomObject]@{ NoRelease = $true } }
+            return [PSCustomObject]@{ Failed = $true; Error = $_.Exception.Message }
+        }
+    }).AddArgument($script:UpdateRepo)
+    $script:_appUpdHandle = $script:_appUpdPS.BeginInvoke()
+    $script:_appUpdPollTmr = New-Object System.Windows.Threading.DispatcherTimer
+    $script:_appUpdPollTmr.Interval = [TimeSpan]::FromMilliseconds(250)
+    $script:_appUpdPollTmr.Add_Tick({
+        if (-not $script:_appUpdHandle -or -not $script:_appUpdHandle.IsCompleted) { return }
+        $script:_appUpdPollTmr.Stop()
+        $res = $null
+        try { $res = $script:_appUpdPS.EndInvoke($script:_appUpdHandle) | Select-Object -First 1 } catch {}
+        try { $script:_appUpdPS.Dispose(); $script:_appUpdRS.Close(); $script:_appUpdRS.Dispose() } catch {}
+        $script:_appUpdPS = $null; $script:_appUpdRS = $null
+        $script:AppUpdateInfo = $res
+        $script:UpdateChecked = $true
+        Update-AppUpdateStatusText
+        if ($btnCheckUpdate) { $btnCheckUpdate.IsEnabled = $true }
+        # Açılış otomatik denetimi: güncelleme varsa kullanıcıya sor
+        # / Startup auto-check: ask the user when an update exists
+        if ($script:_appUpdAutoPrompt -and $res -and -not $res.Failed -and -not $res.NoRelease -and
+            $res.Version -and ([Version]$res.Version -gt [Version]$script:AppVersion)) {
+            $script:_appUpdAutoPrompt = $false
+            $ans = Show-CustomMessageBox -Title (T 'UpdateReadyTitle') -Icon 'Question' -Buttons 'YesNo' `
+                   -Message ((T 'UpdateAutoPromptMsg') -f $res.Tag)
+            if ($ans -eq 'Yes') { Invoke-AppUpdateApply }
+        }
+    })
+    $script:_appUpdPollTmr.Start()
+}
+
+function Invoke-AppUpdateApply {
+    if ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false) { return }
+    $info = $script:AppUpdateInfo
+    if (-not $info -or $info.Failed -or -not $script:ScriptPath) { return }
+    if ($script:PendingUpdateTag -ne $info.Tag) {
+        $tmp = Join-Path $env:TEMP ("MSAM_update_" + [guid]::NewGuid().ToString('N') + '.cmd')
+        try {
+            $script:UpdateDownloading = $true
+            if ($lblUpdateStatus) {
+                $lblUpdateStatus.Text = (T 'UpdateDownloading') -f $info.Tag
+                try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextSecondary') } catch {}
+            }
+            if ($btnApplyUpdate)  { $btnApplyUpdate.IsEnabled = $false }
+            if ($btnCheckUpdate)  { $btnCheckUpdate.IsEnabled = $false }
+            Invoke-WebRequest -Uri $info.AssetUrl -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+            # Asset .zip ise içinden .cmd'yi bul / If the asset is a zip, locate the .cmd inside
+            $srcFile = $tmp
+            $extractDir = $null
+            if ($info.AssetName -match '\.zip$') {
+                $extractDir = Join-Path $env:TEMP ("MSAM_upx_" + [guid]::NewGuid().ToString('N'))
+                Expand-Archive -LiteralPath $tmp -DestinationPath $extractDir -Force
+                $inner = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter '*.cmd' -File | Select-Object -First 1
+                if (-not $inner) { throw 'Update archive does not contain a .cmd file' }
+                $srcFile = $inner.FullName
+            }
+            try {
+                # İndirilen dosyanın gerçekten bu uygulama olduğundan emin ol
+                $head = Get-Content -LiteralPath $srcFile -TotalCount 15 -ErrorAction SilentlyContinue
+                if (-not ($head -match 'MSAM_ARGS|AppVersion|_cmd_')) { throw 'Downloaded file does not look like Microsoft_Store_App_Manager.cmd' }
+                Copy-Item -LiteralPath $srcFile -Destination $script:ScriptPath -Force
+            } finally {
+                if ($extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            $script:PendingUpdateTag = $info.Tag
+        } catch {
+            if ($lblUpdateStatus) {
+                $lblUpdateStatus.Text = (T 'UpdateStatusFailed') -f $_.Exception.Message
+                try { $lblUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'WarningFg') } catch {}
+            }
+            $script:PendingUpdateTag = $null
+        } finally {
+            $script:UpdateDownloading = $false
+            Update-AppUpdateStatusText
+            if ($btnApplyUpdate) { $btnApplyUpdate.IsEnabled = $true }
+            if ($btnCheckUpdate) { $btnCheckUpdate.IsEnabled = $true }
+        }
+    }
+    if ($script:PendingUpdateTag -ne $info.Tag) { return }
+    $ans = Show-CustomMessageBox -Title (T 'UpdateReadyTitle') -Icon 'Question' -Buttons 'YesNo' `
+           -Message ((T 'UpdateReadyMsg') -f $info.Tag)
+    if ($ans -eq 'Yes') {
+        try { Start-Process -FilePath $script:ScriptPath -Verb RunAs } catch { Start-Process -FilePath $script:ScriptPath }
+        try { $window.Close() } catch {}
+    } else {
+        Update-AppUpdateStatusText
+    }
+}
+
+if ($btnCheckUpdate) { $btnCheckUpdate.Add_Click({ Invoke-AppUpdateCheck }) }
+if ($btnApplyUpdate) { $btnApplyUpdate.Add_Click({ Invoke-AppUpdateApply }) }
+
 if ($btnApplySettings) {
     $btnApplySettings.Add_Click({
         if ($cmbSettingsLang) {
-            $script:Lang = if ($cmbSettingsLang.SelectedIndex -eq 0) { 'EN' } else { 'TR' }
+            $newLang = Get-SelectedLangCode $cmbSettingsLang
+            if ($newLang) { $script:Lang = $newLang; $script:LangManual = $true }
         }
         if ($cmbSettingsTheme) {
             $ti = $cmbSettingsTheme.SelectedIndex
@@ -11320,10 +18318,25 @@ if ($btnApplySettings) {
         if ($chkShowInstallResultPopup) {
             $script:AppSettings.ShowInstallResultPopup = [bool]$chkShowInstallResultPopup.IsChecked
         }
+        if ($chkUpdateChecks) {
+            $script:AppSettings.UpdateChecksEnabled = [bool]$chkUpdateChecks.IsChecked
+        }
+        if ($chkAutoRepairWinget) {
+            $script:AppSettings.AutoRepairWinget = [bool]$chkAutoRepairWinget.IsChecked
+        }
+        if ($cmbSettingsAnim -and $cmbSettingsAnim.SelectedItem -and $cmbSettingsAnim.SelectedItem.Tag) {
+            $script:AppSettings.LoadingAnim = [string]$cmbSettingsAnim.SelectedItem.Tag
+            Apply-LoadingAnimStyle
+        }
+        if ($cmbSettingsView -and $cmbSettingsView.SelectedItem -and $cmbSettingsView.SelectedItem.Tag) {
+            $wantGrid = ([string]$cmbSettingsView.SelectedItem.Tag -eq 'Grid')
+            if ($wantGrid -ne $script:AppsGridView) { Set-AppsViewMode -Grid $wantGrid }
+        }
         Set-Language
         Save-AppSettings
+        if (Get-Command Update-AppUpdateCardState -ErrorAction SilentlyContinue) { Update-AppUpdateCardState }
         Show-SettingsFeedback
-        $statusMsg = if ($script:Lang -eq 'TR') { 'Ayarlar uygulandı.' } else { 'Settings applied.' }
+        $statusMsg = (T 'SettingsApplied')
         Set-Status $statusMsg
     })
 }
@@ -11397,6 +18410,7 @@ if ($btnResetSettings) {
         $defDl = Join-Path $env:USERPROFILE 'Downloads\StorePackages'
         $script:AppSettings.DownloadFolder       = $defDl
         $script:AppSettings.Lang                 = 'EN'
+        $script:AppSettings.LangManual           = $false
         $script:AppSettings.Theme                = 'Dark'
         $script:AppSettings.DefaultArch          = 'x64'
         $script:AppSettings.DefaultRing          = 'Retail'
@@ -11404,16 +18418,19 @@ if ($btnResetSettings) {
         $script:AppSettings.DeleteAfterInstall       = $false
         $script:AppSettings.AutoInstallAfterDownload = $false
         $script:AppSettings.ShowInstallResultPopup   = $false
+        $script:AppSettings.UpdateChecksEnabled      = $true
         $script:AppSettings.BackgroundOverlay        = 'None'
         $script:AppSettings.UiFontFamily         = 'Segoe UI'
         $script:AppSettings.UiFontSize           = 'Normal'
         $script:AppSettings.TextColorMode        = 'Default'
+        $script:AppSettings.LoadingAnim          = 'Spinner'
         $script:AppSettings.WingetIgnoredUpdates = @()
         $script:AppSettings.InstalledIgnoredApps = @()
 
         $script:DownloadFolder = $defDl
         if (-not (Test-Path $script:DownloadFolder)) { New-Item -ItemType Directory -Path $script:DownloadFolder -Force | Out-Null }
         $script:Lang = 'EN'
+        $script:LangManual = $false
 
         $script:SyncingSettings = $true
         $script:SyncingArch     = $true
@@ -11425,6 +18442,8 @@ if ($btnResetSettings) {
             if ($cmbSettingsFont)       { $cmbSettingsFont.SelectedIndex       = 0 }
             if ($cmbSettingsFontSize)   { $cmbSettingsFontSize.SelectedIndex   = 1 }
             if ($cmbSettingsTextTone)   { $cmbSettingsTextTone.SelectedIndex   = 0 }
+            if ($cmbSettingsAnim)       { $cmbSettingsAnim.SelectedIndex       = 0 }
+            if ($cmbSettingsView)       { $cmbSettingsView.SelectedIndex       = 0 }
             if ($cmbSettingsOverlay)    { $cmbSettingsOverlay.SelectedIndex    = 0 }
             if ($cmbSettingsArch)       { $cmbSettingsArch.SelectedIndex       = 0 }
             if ($cmbArch)               { $cmbArch.SelectedIndex               = 0 }
@@ -11435,6 +18454,8 @@ if ($btnResetSettings) {
             if ($chkDeleteAfterInstall)       { $chkDeleteAfterInstall.IsChecked       = $false }
             if ($chkAutoInstallAfterDownload) { $chkAutoInstallAfterDownload.IsChecked = $false }
             if ($chkShowInstallResultPopup)   { $chkShowInstallResultPopup.IsChecked   = $false }
+            if ($chkUpdateChecks)             { $chkUpdateChecks.IsChecked             = $true }
+            if ($chkAutoRepairWinget)         { $chkAutoRepairWinget.IsChecked         = $false }
         } finally {
             $script:SyncingSettings = $false
             $script:SyncingArch     = $false
@@ -11444,6 +18465,8 @@ if ($btnResetSettings) {
         Set-BackgroundOverlay -OverlayType 'None'
         Set-AppTheme -ThemeName 'Dark'
         Set-AppTypography -FontName 'Segoe UI' -SizePreset 'Normal'
+        # Görünüm tercihi de sıfırlanır (combo SelectionChanged SyncingSettings'te engellendiği için doğrudan uygulanır)
+        if (Get-Command Set-AppsViewMode -ErrorAction SilentlyContinue) { Set-AppsViewMode -Grid $false }
         Set-Language
         Save-AppSettings
         Update-RestoreHiddenButton
@@ -11460,7 +18483,8 @@ if ($btnWingetGoSettings) {
 if ($cmbSettingsLang) {
     $cmbSettingsLang.Add_SelectionChanged({
         if ($script:InitInProgress -or $script:SyncingSettings) { return }
-        $script:Lang = if ($cmbSettingsLang.SelectedIndex -eq 0) { 'EN' } else { 'TR' }
+        $newLang = Get-SelectedLangCode $cmbSettingsLang
+        if ($newLang) { $script:Lang = $newLang; $script:LangManual = $true }
         Set-Language
         Save-AppSettings
         Show-SettingsFeedback
@@ -11499,6 +18523,23 @@ if ($chkShowInstallResultPopup) {
         Show-SettingsFeedback
     })
 }
+if ($chkUpdateChecks) {
+    $chkUpdateChecks.Add_Click({
+        if ($script:InitInProgress -or $script:SyncingSettings) { return }
+        $script:AppSettings.UpdateChecksEnabled = [bool]$chkUpdateChecks.IsChecked
+        Save-AppSettings
+        if (Get-Command Update-AppUpdateCardState -ErrorAction SilentlyContinue) { Update-AppUpdateCardState }
+        Show-SettingsFeedback
+    })
+}
+if ($chkAutoRepairWinget) {
+    $chkAutoRepairWinget.Add_Click({
+        if ($script:InitInProgress -or $script:SyncingSettings) { return }
+        $script:AppSettings.AutoRepairWinget = [bool]$chkAutoRepairWinget.IsChecked
+        Save-AppSettings
+        Show-SettingsFeedback
+    })
+}
 
 $NavList.Add_SelectionChanged({
     Set-PageHeader
@@ -11516,9 +18557,25 @@ $NavList.Add_SelectionChanged({
     if ($installedToolbar) { $installedToolbar.Visibility = if ($idx -eq 1) { 'Visible' } else { 'Collapsed' } }
     if ($inputCard)        { $inputCard.Visibility        = if ($idx -eq 0) { 'Visible' } else { 'Collapsed' } }
     if ($statusBar)        { $statusBar.Visibility        = if ($idx -eq 0 -and $lblStatus -and -not (Test-IsIdleFetchStatus $lblStatus.Text)) { 'Visible' } else { 'Collapsed' } }
-    # Bottom floating pill ONLY displays on Tab 0 (Fetch Packages) — never leaks onto Winget or other tabs
-    if ($bottomBarBorder)  { $bottomBarBorder.Visibility  = if ($idx -eq 0) { 'Visible' } else { 'Collapsed' } }
-    if ($bottomBar)        { $bottomBar.Visibility        = if ($idx -eq 0) { 'Visible' } else { 'Collapsed' } }
+    # Alt bar: sekmeye göre sayfa seçimi + Fetch'te her zaman / Installed-Winget'te işlem sırasında
+    Update-BottomBarVisibility
+    # Izgara görünümünde: Installed'ın kayıtlı yüksekliğini panel değişimiyle
+    # aynı karede uygula (sıçramayı görünmez kılar), ardından gerçek ölçümle düzelt.
+    # Winget'e geçişte yükseklik uygulanmaz — pencere yüksekliği sekmeler arasında sabit kalır
+    # (eski sürümde kayıtlı GridWinH2 uygulanıyor ve pencere uzuyordu).
+    if ($script:AppsGridView -and $idx -in @(1,2) -and $script:AppSettings) {
+        if ($idx -eq 1) {
+            $hv = 0.0
+            try { $hv = [double]$script:AppSettings.GridWinH1 } catch {}
+            if ($hv -gt 100) { $window.Height = [Math]::Max($window.MinHeight, $hv) }
+        }
+        $didx = $idx
+        if (-not $script:_gridHDoneTabs[$didx]) {
+            $window.Dispatcher.BeginInvoke([Action]{
+                try { Resize-WindowForGridCards } catch {}
+            }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+        }
+    }
 
     if ($idx -eq 1 -and $lvInstalled.Items.Count -eq 0) { Import-InstalledApps }
     if ($idx -eq 2) { Initialize-WingetTab }
@@ -11531,12 +18588,13 @@ $NavList.Add_SelectionChanged({
         }
         if ($lblRuntime) { $lblRuntime.Text = "PowerShell $($PSVersionTable.PSVersion)" }
         Update-RestoreHiddenButton
+        if (Get-Command Update-AppUpdateStatusText -ErrorAction SilentlyContinue) { Update-AppUpdateStatusText }
 
         $script:SyncingSettings = $true
         $script:SyncingRing     = $true
         $script:SyncingArch     = $true
         try {
-            if ($cmbSettingsLang)  { $cmbSettingsLang.SelectedIndex  = if ($script:Lang -eq 'EN') { 0 } else { 1 } }
+            if ($cmbSettingsLang)  { $cmbSettingsLang.SelectedIndex  = Get-LangComboIndex $script:Lang }
             if ($cmbSettingsTheme) {
                 $ti = $script:ThemeNames.IndexOf($script:CurrentTheme)
                 $cmbSettingsTheme.SelectedIndex = if ($ti -ge 0) { $ti } else { 0 }
@@ -11559,6 +18617,16 @@ $NavList.Add_SelectionChanged({
                     if ([string]$cmbSettingsTextTone.Items[$tti].Tag -eq $curTt) { $cmbSettingsTextTone.SelectedIndex = $tti; break }
                 }
             }
+            if ($cmbSettingsAnim) {
+                $curAnim = Get-LoadingAnimMode
+                for ($ai2 = 0; $ai2 -lt $cmbSettingsAnim.Items.Count; $ai2++) {
+                    if ([string]$cmbSettingsAnim.Items[$ai2].Tag -eq $curAnim) { $cmbSettingsAnim.SelectedIndex = $ai2; break }
+                }
+            }
+            if ($cmbSettingsView) {
+                $viewIdx = if ($script:AppsGridView) { 1 } else { 0 }
+                if ($cmbSettingsView.SelectedIndex -ne $viewIdx) { $cmbSettingsView.SelectedIndex = $viewIdx }
+            }
             if ($cmbSettingsArch) {
                 $ai = @('x64','x86','ARM64','ARM').IndexOf($script:AppSettings.DefaultArch)
                 if ($ai -ge 0) { $cmbSettingsArch.SelectedIndex = $ai }
@@ -11571,6 +18639,8 @@ $NavList.Add_SelectionChanged({
             if ($chkDeleteAfterInstall)       { $chkDeleteAfterInstall.IsChecked       = [bool]$script:AppSettings.DeleteAfterInstall }
             if ($chkAutoInstallAfterDownload) { $chkAutoInstallAfterDownload.IsChecked = [bool]$script:AppSettings.AutoInstallAfterDownload }
             if ($chkShowInstallResultPopup)   { $chkShowInstallResultPopup.IsChecked   = [bool]$script:AppSettings.ShowInstallResultPopup }
+            if ($chkUpdateChecks)             { $chkUpdateChecks.IsChecked             = ($script:AppSettings.UpdateChecksEnabled -ne $false) }
+            if ($chkAutoRepairWinget)         { $chkAutoRepairWinget.IsChecked         = [bool]$script:AppSettings.AutoRepairWinget }
             if ($cmbSettingsOverlay) {
                 $currentOv = if ($script:AppSettings.BackgroundOverlay) { $script:AppSettings.BackgroundOverlay } else { 'None' }
                 $ovIdx = @('None','Wave','Grid').IndexOf($currentOv)
@@ -11598,12 +18668,15 @@ $NavList.Add_SelectionChanged({
             $btnUpdateWinget.Add_Click({
                 $btnUpdateWinget.IsEnabled = $false
                 if ($btnCheckWingetVersion) { $btnCheckWingetVersion.IsEnabled = $false }
+                if (-not $script:ActiveOpKeys) { $script:ActiveOpKeys = [System.Collections.Generic.HashSet[string]]::new() }
+                [void]$script:ActiveOpKeys.Add('wingetself')
+                if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
                 $script:_wgLogFile = [System.IO.Path]::Combine($env:TEMP, "wg_upd_$PID.txt")
                 '' | Set-Content $script:_wgLogFile -Encoding UTF8 -Force
 
                 if ($lblWingetUpdateStatus) {
                     $lblWingetUpdateStatus.Text       = (T 'SetWingetStep1Start')
-                    $lblWingetUpdateStatus.Foreground = $window.Resources['WarningFg']
+                    $lblWingetUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'WarningFg')
                     $lblWingetUpdateStatus.Visibility = 'Visible'
                 }
                 if ($progWingetUpdate) { $progWingetUpdate.Value = 0; $progWingetUpdate.Visibility = 'Collapsed' }
@@ -11774,7 +18847,7 @@ $NavList.Add_SelectionChanged({
                             $txt = $last -replace '^(PROG:|OK:|FAIL:)',''
                             $resKey = if ($last -match '^FAIL:') { 'DangerFg' } elseif ($last -match '^OK:') { 'SuccessFg' } else { 'WarningFg' }
                             $lblWingetUpdateStatus.Text       = $txt
-                            $lblWingetUpdateStatus.Foreground = $window.Resources[$resKey]
+                            $lblWingetUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $resKey)
                             $lblWingetUpdateStatus.Visibility = 'Visible'
                             if ($progWingetUpdate) {
                                 if ($last -match '\((\d+)%\)') {
@@ -11799,20 +18872,171 @@ $NavList.Add_SelectionChanged({
                     try { Remove-Item $script:_wgLogFile -Force -ErrorAction SilentlyContinue } catch {}
 
                     Invoke-SettingsWingetVersionCheck
+                    if ($script:ActiveOpKeys) { [void]$script:ActiveOpKeys.Remove('wingetself') }
+                    if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
                     if ($btnUpdateWinget) { $btnUpdateWinget.IsEnabled = $true }
                 })
                 $script:_wgUpdPollTmr.Start()
+            })
+        }
+
+        if ($btnRepairWinget -and -not $script:_wgRepBound) {
+            $script:_wgRepBound = $true
+            $btnRepairWinget.Add_Click({
+                $btnRepairWinget.IsEnabled = $false
+                if ($btnCheckWingetVersion) { $btnCheckWingetVersion.IsEnabled = $false }
+                if ($btnUpdateWinget)       { $btnUpdateWinget.IsEnabled       = $false }
+                if (-not $script:ActiveOpKeys) { $script:ActiveOpKeys = [System.Collections.Generic.HashSet[string]]::new() }
+                [void]$script:ActiveOpKeys.Add('wingetself')
+                if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
+                $script:_wgRepLogFile = [System.IO.Path]::Combine($env:TEMP, "wg_rep_$PID.txt")
+                '' | Set-Content $script:_wgRepLogFile -Encoding UTF8 -Force
+
+                if ($lblWingetUpdateStatus) {
+                    $lblWingetUpdateStatus.Text = (T 'SetWingetRepairing')
+                    $lblWingetUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'WarningFg')
+                    $lblWingetUpdateStatus.Visibility = 'Visible'
+                }
+                if ($progWingetUpdate) { $progWingetUpdate.Value = 0; $progWingetUpdate.Visibility = 'Collapsed' }
+                if ($lblWingetVersionVal) { $lblWingetVersionVal.Text = (T 'SetWingetRepairing') }
+
+                $msgTable = @{
+                    Step1 = (T 'SetWingetRepairStep1')
+                    Step2 = (T 'SetWingetRepairStep2')
+                    Step3 = (T 'SetWingetRepairStep3')
+                    Done  = (T 'SetWingetRepairDone')
+                    Fail  = (T 'SetWingetRepairFail')
+                }
+
+                $script:_wgRepRS = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+                $script:_wgRepRS.Open()
+                $script:_wgRepPS = [System.Management.Automation.PowerShell]::Create()
+                $script:_wgRepPS.Runspace = $script:_wgRepRS
+                [void]$script:_wgRepPS.AddScript({
+                    param($lf, $m)
+                    function WLog { param($msg) Add-Content $lf -Value $msg -Encoding UTF8 -Force }
+
+                    # Adim 1: App Installer'i yeniden kaydet (bozuk Store kaydi icin)
+                    WLog "PROG:$($m.Step1)"
+                    $regOk = $false; $regErr = ''
+                    $waDir = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+                    $candidates = @(
+                        "$waDir\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\AppxManifest.xml"
+                    )
+                    $wpkg = Get-AppxPackage -AllUsers -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($wpkg -and $wpkg.InstallLocation) { $candidates += (Join-Path $wpkg.InstallLocation 'AppxManifest.xml') }
+                    foreach ($mf in $candidates) {
+                        if ($mf -and (Test-Path $mf)) {
+                            try { Add-AppxPackage -DisableDevelopmentMode -Register $mf -ErrorAction Stop; $regOk = $true; break } catch { $regErr = $_.Exception.Message }
+                        }
+                    }
+                    if (-not $regOk) {
+                        try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop; $regOk = $true } catch { $regErr = $_.Exception.Message }
+                    }
+                    WLog ($(if ($regOk) { '  [+] App Installer re-registered' } else { "  [!] Re-register failed: $regErr" }))
+
+                    # Adim 2: kullanici PATH'ine WindowsApps ekle (winget komutu bulunamama sorunu)
+                    WLog "PROG:$($m.Step2)"
+                    $pathNote = ''
+                    try {
+                        if ($env:PATH -notlike "*$waDir*") { $env:PATH = "$waDir;$env:PATH" }
+                        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+                        if ($key) {
+                            try {
+                                $up = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+                                $entries = @($up -split ';' | Where-Object { $_.Trim() -ne '' })
+                                $hasWa = $false
+                                foreach ($e in $entries) {
+                                    $ex = $e -replace '%LOCALAPPDATA%', $env:LOCALAPPDATA
+                                    if ($ex.TrimEnd('\') -ieq $waDir.TrimEnd('\')) { $hasWa = $true; break }
+                                }
+                                if (-not $hasWa) {
+                                    $key.SetValue('Path', (($entries + $waDir) -join ';'), 'ExpandString')
+                                    $pathNote = 'user PATH updated'
+                                } else { $pathNote = 'user PATH already OK' }
+                            } finally { $key.Close() }
+                        } else { $pathNote = 'registry key unavailable' }
+                    } catch { $pathNote = "PATH fix failed: $($_.Exception.Message)" }
+                    WLog "  [+] $pathNote"
+
+                    # Adim 3: winget --version ile dogrula
+                    WLog "PROG:$($m.Step3)"
+                    try { $env:PATH = "$waDir;$env:PATH" } catch {}
+                    $wp = $null
+                    $cmd = Get-Command winget -ErrorAction SilentlyContinue
+                    if ($cmd) { $wp = $cmd.Source }
+                    if (-not $wp -and (Test-Path "$waDir\winget.exe")) { $wp = "$waDir\winget.exe" }
+                    if (-not $wp -and $wpkg -and $wpkg.InstallLocation) {
+                        $cand = Join-Path $wpkg.InstallLocation 'winget.exe'
+                        if (Test-Path $cand) { $wp = $cand }
+                    }
+                    $verTxt = ''; $verOk = $false
+                    if ($wp) {
+                        try {
+                            $verTxt = ((& $wp --version 2>&1) -join ' ').Trim()
+                            if ($verTxt -match '\d+\.\d+') { $verOk = $true }
+                        } catch {}
+                    }
+                    if ($verOk) {
+                        WLog "OK:$($m.Done -f $verTxt)"
+                    } else {
+                        WLog "FAIL:$($m.Fail -f $(if ($verTxt) { $verTxt } else { 'winget.exe not found or not runnable' }))"
+                    }
+                }).AddArgument($script:_wgRepLogFile).AddArgument($msgTable)
+
+                $script:_wgRepHandle = $script:_wgRepPS.BeginInvoke()
+
+                $script:_wgRepPollTmr = New-Object System.Windows.Threading.DispatcherTimer
+                $script:_wgRepPollTmr.Interval = [TimeSpan]::FromMilliseconds(300)
+                $script:_wgRepPollTmr.Add_Tick({
+                    try {
+                        $lines = [System.IO.File]::ReadAllLines($script:_wgRepLogFile, [System.Text.Encoding]::UTF8)
+                        $last  = $lines | Where-Object { $_ } | Select-Object -Last 1
+                        if ($last -and $lblWingetUpdateStatus) {
+                            $txt = $last -replace '^(PROG:|OK:|FAIL:)',''
+                            $resKey = if ($last -match '^FAIL:') { 'DangerFg' } elseif ($last -match '^OK:') { 'SuccessFg' } else { 'WarningFg' }
+                            $lblWingetUpdateStatus.Text       = $txt
+                            $lblWingetUpdateStatus.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $resKey)
+                            $lblWingetUpdateStatus.Visibility = 'Visible'
+                            if ($progWingetUpdate) {
+                                if ($last -match '^OK:|^FAIL:') {
+                                    $progWingetUpdate.Value      = if ($last -match '^OK:') { 100 } else { 0 }
+                                    $progWingetUpdate.Visibility = 'Collapsed'
+                                }
+                            }
+                        }
+                    } catch {}
+
+                    if (-not $script:_wgRepHandle -or -not $script:_wgRepHandle.IsCompleted) { return }
+                    $script:_wgRepPollTmr.Stop()
+                    try {
+                        $script:_wgRepPS.EndInvoke($script:_wgRepHandle) | Out-Null
+                        $script:_wgRepPS.Dispose()
+                        $script:_wgRepRS.Close(); $script:_wgRepRS.Dispose()
+                        $script:_wgRepPS = $null; $script:_wgRepRS = $null
+                    } catch {}
+                    try { Remove-Item $script:_wgRepLogFile -Force -ErrorAction SilentlyContinue } catch {}
+
+                    $script:_wgRepCompleted = $true
+                    Invoke-SettingsWingetVersionCheck
+                    if ($script:ActiveOpKeys) { [void]$script:ActiveOpKeys.Remove('wingetself') }
+                    if (Get-Command Update-GlobalBusyButtons -ErrorAction SilentlyContinue) { Update-GlobalBusyButtons }
+                    if ($btnRepairWinget) { $btnRepairWinget.IsEnabled = $true }
+                    if ($btnUpdateWinget) { $btnUpdateWinget.IsEnabled = $true }
+                })
+                $script:_wgRepPollTmr.Start()
             })
         }
     }
 })
 
 $btnLang.Add_Click({
-    $script:Lang = if ($script:Lang -eq 'EN') { 'TR' } else { 'EN' }
+    $script:Lang = Get-NextLang $script:Lang
+    $script:LangManual = $true
     Set-Language
     $script:SyncingSettings = $true
     try {
-        if ($cmbSettingsLang) { $cmbSettingsLang.SelectedIndex = if ($script:Lang -eq 'EN') { 0 } else { 1 } }
+        if ($cmbSettingsLang) { $cmbSettingsLang.SelectedIndex = Get-LangComboIndex $script:Lang }
     } finally {
         $script:SyncingSettings = $false
     }
@@ -11824,30 +19048,30 @@ $script:Themes = @{
     'Dark' = @{
         AccentBrush   = '#F2F2F4'; AccentHover = '#D4D4DA'; AccentPress = '#B0B0B8'; AccentFg = '#111113'
         SurfaceBrush  = '#18181C'; SidebarBrush = '#101013'; CardBrush = '#1E1E22'
-        ListBrush     = '#141417'; TextPrimary = '#F2F2F4'; TextSecondary = '#A8A8B0'
-        TextDisabled  = '#6E6E78'; RowAlt = '#1A1A1F'; BorderColor = '#2E2E36'
+        ListBrush     = '#141417'; TextPrimary = '#F4F4F6'; TextSecondary = '#B8B8C2'
+        TextDisabled  = '#8A8A96'; RowAlt = '#1A1A1F'; BorderColor = '#2E2E36'
         InputBg       = '#141417'; InputBorder = '#3A3A42'; HeaderBg = '#101013'
-        MenuBg        = '#1C1C21'; MenuHover = '#2A2A30'; TitleBarBg = '#101013'; TitleBarFg = '#B9B9C2'
+        MenuBg        = '#1C1C21'; MenuHover = '#2A2A30'; TitleBarBg = '#101013'; TitleBarFg = '#E2E2E8'
         NavSelectedBg = '#26262B'; UpdateRowBg = '#1CFFFFFF'; ScrollThumb = '#3A3A42'
-        DangerFg      = '#F2F2F4'; DangerBg = '#3A3A42'; WarningFg = '#E7E7EB'; WarningBg = '#2E2E35'
-        SuccessFg     = '#D4D4DA'; SuccessBg = '#2A2A30'; InfoFg = '#C4C4CC'; InfoBg = '#26262B'
+        DangerFg      = '#F4F4F6'; DangerBg = '#3A3A42'; WarningFg = '#ECECF0'; WarningBg = '#2E2E36'
+        SuccessFg     = '#E0E0E6'; SuccessBg = '#2A2A32'; InfoFg = '#D4D4DC'; InfoBg = '#26262E'
     }
     'Light' = @{
         AccentBrush   = '#18181B'; AccentHover = '#3F3F46'; AccentPress = '#52525B'; AccentFg = '#FFFFFF'
         SurfaceBrush  = '#FFFFFF'; SidebarBrush = '#F4F4F5'; CardBrush = '#FAFAFA'
-        ListBrush     = '#FFFFFF'; TextPrimary = '#18181B'; TextSecondary = '#52525B'
-        TextDisabled  = '#71717A'; RowAlt = '#F4F4F5'; BorderColor = '#D4D4D8'
+        ListBrush     = '#FFFFFF'; TextPrimary = '#18181B'; TextSecondary = '#45454D'
+        TextDisabled  = '#63636D'; RowAlt = '#F4F4F5'; BorderColor = '#D4D4D8'
         InputBg       = '#FFFFFF'; InputBorder = '#C4C4CC'; HeaderBg = '#ECECEF'
         MenuBg        = '#FFFFFF'; MenuHover = '#E4E4E7'; TitleBarBg = '#E4E4E7'; TitleBarFg = '#18181B'
         NavSelectedBg = '#E4E4E7'; UpdateRowBg = '#1A000000'; ScrollThumb = '#A1A1AA'
-        DangerFg      = '#27272A'; DangerBg = '#E4E4E7'; WarningFg = '#52525B'; WarningBg = '#E4E4E7'
-        SuccessFg     = '#3F3F46'; SuccessBg = '#E4E4E7'; InfoFg = '#3F3F46'; InfoBg = '#E4E4E7'
+        DangerFg      = '#27272A'; DangerBg = '#E4E4E7'; WarningFg = '#3F3F46'; WarningBg = '#E4E4E7'
+        SuccessFg     = '#27272A'; SuccessBg = '#E4E4E7'; InfoFg = '#27272A'; InfoBg = '#E4E4E7'
     }
     'iTunes' = @{
         AccentBrush   = '#0066CC'; AccentHover = '#0052A3'; AccentPress = '#003D7A'; AccentFg = '#FFFFFF'
         SurfaceBrush  = '#F5F5F7'; SidebarBrush = '#EBEBF0'; CardBrush = '#FFFFFF'
-        ListBrush     = '#FFFFFF'; TextPrimary = '#1D1D1F'; TextSecondary = '#52525B'
-        TextDisabled  = '#71717A'; RowAlt = '#F4F5F8'; BorderColor = '#D1D1D6'
+        ListBrush     = '#FFFFFF'; TextPrimary = '#1D1D1F'; TextSecondary = '#45454E'
+        TextDisabled  = '#62626C'; RowAlt = '#F4F5F8'; BorderColor = '#D1D1D6'
         InputBg       = '#FFFFFF'; InputBorder = '#C7C7CC'; HeaderBg = '#EFEFF4'
         MenuBg        = '#FFFFFF'; MenuHover = '#E5E5EA'; TitleBarBg = '#E5E5EA'; TitleBarFg = '#1D1D1F'
         NavSelectedBg = '#DCDCE2'; UpdateRowBg = '#1C0066CC'; ScrollThumb = '#AEAEB2'
@@ -11857,8 +19081,8 @@ $script:Themes = @{
     'Intel' = @{
         AccentBrush   = '#00C7FD'; AccentHover = '#00A8D8'; AccentPress = '#007FAA'; AccentFg = '#060608'
         SurfaceBrush  = '#0A0A0F'; SidebarBrush = '#060608'; CardBrush = '#0E0E15'
-        ListBrush     = '#0B0B12'; TextPrimary = '#E8EAF0'; TextSecondary = '#8BB8D4'
-        TextDisabled  = '#525866'; RowAlt = '#0F111A'; BorderColor = '#1E2230'
+        ListBrush     = '#0B0B12'; TextPrimary = '#E8EAF0'; TextSecondary = '#9EC8E2'
+        TextDisabled  = '#788296'; RowAlt = '#0F111A'; BorderColor = '#1E2230'
         InputBg       = '#0B0B12'; InputBorder = '#2A3042'; HeaderBg = '#070709'
         MenuBg        = '#0E0E15'; MenuHover = '#1A1E2B'; TitleBarBg = '#070709'; TitleBarFg = '#E8EAF0'
         NavSelectedBg = '#171C29'; UpdateRowBg = '#1C00C7FD'; ScrollThumb = '#2E3548'
@@ -11868,8 +19092,8 @@ $script:Themes = @{
     'Dracula' = @{
         AccentBrush   = '#BD93F9'; AccentHover = '#D6ACFF'; AccentPress = '#9D73D9'; AccentFg = '#1E1F29'
         SurfaceBrush  = '#282A36'; SidebarBrush = '#21222C'; CardBrush = '#313442'
-        ListBrush     = '#282A36'; TextPrimary = '#F8F8F2'; TextSecondary = '#C4B5F4'
-        TextDisabled  = '#7B88B8'; RowAlt = '#303342'; BorderColor = '#44475A'
+        ListBrush     = '#282A36'; TextPrimary = '#F8F8F2'; TextSecondary = '#D0C4F7'
+        TextDisabled  = '#99A5D1'; RowAlt = '#303342'; BorderColor = '#44475A'
         InputBg       = '#21222C'; InputBorder = '#6272A4'; HeaderBg = '#21222C'
         MenuBg        = '#282A36'; MenuHover = '#44475A'; TitleBarBg = '#21222C'; TitleBarFg = '#F8F8F2'
         NavSelectedBg = '#44475A'; UpdateRowBg = '#1CBD93F9'; ScrollThumb = '#6272A4'
@@ -11879,8 +19103,8 @@ $script:Themes = @{
     'Nord' = @{
         AccentBrush   = '#88C0D0'; AccentHover = '#8FBCBB'; AccentPress = '#81A1C1'; AccentFg = '#1E222A'
         SurfaceBrush  = '#2E3440'; SidebarBrush = '#242933'; CardBrush = '#353C4A'
-        ListBrush     = '#2E3440'; TextPrimary = '#ECEFF4'; TextSecondary = '#B8C5D6'
-        TextDisabled  = '#67748C'; RowAlt = '#363D4C'; BorderColor = '#4C566A'
+        ListBrush     = '#2E3440'; TextPrimary = '#ECEFF4'; TextSecondary = '#C7D3E3'
+        TextDisabled  = '#8D9BB5'; RowAlt = '#363D4C'; BorderColor = '#4C566A'
         InputBg       = '#272C36'; InputBorder = '#4C566A'; HeaderBg = '#242933'
         MenuBg        = '#2E3440'; MenuHover = '#3B4252'; TitleBarBg = '#242933'; TitleBarFg = '#ECEFF4'
         NavSelectedBg = '#434C5E'; UpdateRowBg = '#1C88C0D0'; ScrollThumb = '#4C566A'
@@ -11890,8 +19114,8 @@ $script:Themes = @{
     'Solarized Dark' = @{
         AccentBrush   = '#3BA0E6'; AccentHover = '#2AA198'; AccentPress = '#268BD2'; AccentFg = '#00212B'
         SurfaceBrush  = '#002B36'; SidebarBrush = '#073642'; CardBrush = '#073642'
-        ListBrush     = '#002B36'; TextPrimary = '#EEE8D5'; TextSecondary = '#93A1A1'
-        TextDisabled  = '#657B83'; RowAlt = '#05313C'; BorderColor = '#194957'
+        ListBrush     = '#002B36'; TextPrimary = '#EEE8D5'; TextSecondary = '#AEBCBC'
+        TextDisabled  = '#83989E'; RowAlt = '#05313C'; BorderColor = '#194957'
         InputBg       = '#00252E'; InputBorder = '#2B5B69'; HeaderBg = '#073642'
         MenuBg        = '#002B36'; MenuHover = '#0D4655'; TitleBarBg = '#073642'; TitleBarFg = '#EEE8D5'
         NavSelectedBg = '#0E4C5C'; UpdateRowBg = '#1C3BA0E6'; ScrollThumb = '#3C6B78'
@@ -11901,8 +19125,8 @@ $script:Themes = @{
     'Solarized Light' = @{
         AccentBrush   = '#1D6FA5'; AccentHover = '#155A8A'; AccentPress = '#0F466B'; AccentFg = '#FFFFFF'
         SurfaceBrush  = '#FDF6E3'; SidebarBrush = '#EEE8D5'; CardBrush = '#F5EFDC'
-        ListBrush     = '#FDF6E3'; TextPrimary = '#073642'; TextSecondary = '#586E75'
-        TextDisabled  = '#7D8E91'; RowAlt = '#F3ECD8'; BorderColor = '#D6D0BD'
+        ListBrush     = '#FDF6E3'; TextPrimary = '#073642'; TextSecondary = '#43585F'
+        TextDisabled  = '#5E7276'; RowAlt = '#F3ECD8'; BorderColor = '#D6D0BD'
         InputBg       = '#FDF6E3'; InputBorder = '#B4AE9A'; HeaderBg = '#EEE8D5'
         MenuBg        = '#FDF6E3'; MenuHover = '#E6E0CC'; TitleBarBg = '#EEE8D5'; TitleBarFg = '#073642'
         NavSelectedBg = '#DFD9C5'; UpdateRowBg = '#1E1D6FA5'; ScrollThumb = '#93A1A1'
@@ -11912,8 +19136,8 @@ $script:Themes = @{
     'Monokai' = @{
         AccentBrush   = '#FD971F'; AccentHover = '#E68410'; AccentPress = '#CC7208'; AccentFg = '#1E1F1C'
         SurfaceBrush  = '#272822'; SidebarBrush = '#1E1F1C'; CardBrush = '#32332B'
-        ListBrush     = '#272822'; TextPrimary = '#F8F8F2'; TextSecondary = '#CFCFC2'
-        TextDisabled  = '#85816E'; RowAlt = '#31322A'; BorderColor = '#49483E'
+        ListBrush     = '#272822'; TextPrimary = '#F8F8F2'; TextSecondary = '#D8D8CC'
+        TextDisabled  = '#A19D8A'; RowAlt = '#31322A'; BorderColor = '#49483E'
         InputBg       = '#1E1F1C'; InputBorder = '#666454'; HeaderBg = '#1E1F1C'
         MenuBg        = '#272822'; MenuHover = '#3E3D32'; TitleBarBg = '#1E1F1C'; TitleBarFg = '#F8F8F2'
         NavSelectedBg = '#3E3D32'; UpdateRowBg = '#1CFD971F'; ScrollThumb = '#666454'
@@ -11923,8 +19147,8 @@ $script:Themes = @{
     'Synthwave' = @{
         AccentBrush   = '#36F9F6'; AccentHover = '#22DCD9'; AccentPress = '#14B5B2'; AccentFg = '#1A1426'
         SurfaceBrush  = '#2B213A'; SidebarBrush = '#241B2F'; CardBrush = '#332847'
-        ListBrush     = '#2B213A'; TextPrimary = '#FFFFFF'; TextSecondary = '#D4B9F0'
-        TextDisabled  = '#8F89B8'; RowAlt = '#322745'; BorderColor = '#5A4D7A'
+        ListBrush     = '#2B213A'; TextPrimary = '#FFFFFF'; TextSecondary = '#DEC8F5'
+        TextDisabled  = '#A9A3CE'; RowAlt = '#322745'; BorderColor = '#5A4D7A'
         InputBg       = '#241B2F'; InputBorder = '#67588C'; HeaderBg = '#241B2F'
         MenuBg        = '#2B213A'; MenuHover = '#3F3259'; TitleBarBg = '#241B2F'; TitleBarFg = '#F4EEFF'
         NavSelectedBg = '#433560'; UpdateRowBg = '#1C36F9F6'; ScrollThumb = '#5A4D7A'
@@ -11934,8 +19158,8 @@ $script:Themes = @{
     'Cyberpunk' = @{
         AccentBrush   = '#FF2A6D'; AccentHover = '#FF4D88'; AccentPress = '#D91A56'; AccentFg = '#090A0F'
         SurfaceBrush  = '#090A0F'; SidebarBrush = '#020203'; CardBrush = '#12141F'
-        ListBrush     = '#090A0F'; TextPrimary = '#EDEDF0'; TextSecondary = '#9EA4C8'
-        TextDisabled  = '#626782'; RowAlt = '#12141F'; BorderColor = '#282C42'
+        ListBrush     = '#090A0F'; TextPrimary = '#EDEDF0'; TextSecondary = '#B5BBD9'
+        TextDisabled  = '#848AA8'; RowAlt = '#12141F'; BorderColor = '#282C42'
         InputBg       = '#05060A'; InputBorder = '#3A3F5C'; HeaderBg = '#05060A'
         MenuBg        = '#0D0F18'; MenuHover = '#1E2236'; TitleBarBg = '#05060A'; TitleBarFg = '#EDEDF0'
         NavSelectedBg = '#1F243A'; UpdateRowBg = '#1CFF2A6D'; ScrollThumb = '#3A3F5C'
@@ -11945,21 +19169,21 @@ $script:Themes = @{
     'Gruvbox' = @{
         AccentBrush   = '#FE8019'; AccentHover = '#FABD2F'; AccentPress = '#D65D0E'; AccentFg = '#1D2021'
         SurfaceBrush  = '#282828'; SidebarBrush = '#1D2021'; CardBrush = '#32302F'
-        ListBrush     = '#282828'; TextPrimary = '#EBDBB2'; TextSecondary = '#D5C4A1'
-        TextDisabled  = '#928374'; RowAlt = '#32302F'; BorderColor = '#504945'
+        ListBrush     = '#282828'; TextPrimary = '#EBDBB2'; TextSecondary = '#DFCFAF'
+        TextDisabled  = '#A89984'; RowAlt = '#32302F'; BorderColor = '#504945'
         InputBg       = '#1D2021'; InputBorder = '#665C54'; HeaderBg = '#1D2021'
         MenuBg        = '#282828'; MenuHover = '#3C3836'; TitleBarBg = '#1D2021'; TitleBarFg = '#EBDBB2'
         NavSelectedBg = '#3C3836'; UpdateRowBg = '#1CFE8019'; ScrollThumb = '#665C54'
         DangerFg      = '#FB8173'; DangerBg = '#471814'; WarningFg = '#FABD2F'; WarningBg = '#3D3112'
-        SuccessFg     = '#B8BB26'; SuccessBg = '#2B3614'; InfoFg = '#83A598'; InfoBg = '#1B3633'
+        SuccessFg     = '#B8BB26'; SuccessBg = '#2B3614'; InfoFg = '#9EC0B3'; InfoBg = '#1B3633'
     }
     'Tokyo Night' = @{
         AccentBrush   = '#BB9AF7'; AccentHover = '#9D7CD8'; AccentPress = '#7AA2F7'; AccentFg = '#16161E'
         SurfaceBrush  = '#1A1B26'; SidebarBrush = '#16161E'; CardBrush = '#222536'
-        ListBrush     = '#1A1B26'; TextPrimary = '#C0CAF5'; TextSecondary = '#9AA5CE'
-        TextDisabled  = '#68719B'; RowAlt = '#202333'; BorderColor = '#3B4261'
+        ListBrush     = '#1A1B26'; TextPrimary = '#D0D8FA'; TextSecondary = '#B0BBE0'
+        TextDisabled  = '#8791B8'; RowAlt = '#202333'; BorderColor = '#3B4261'
         InputBg       = '#16161E'; InputBorder = '#414868'; HeaderBg = '#16161E'
-        MenuBg        = '#1A1B26'; MenuHover = '#292E42'; TitleBarBg = '#16161E'; TitleBarFg = '#C0CAF5'
+        MenuBg        = '#1A1B26'; MenuHover = '#292E42'; TitleBarBg = '#16161E'; TitleBarFg = '#D0D8FA'
         NavSelectedBg = '#292E42'; UpdateRowBg = '#1CBB9AF7'; ScrollThumb = '#414868'
         DangerFg      = '#F7768E'; DangerBg = '#421622'; WarningFg = '#E0AF68'; WarningBg = '#382D18'
         SuccessFg     = '#9ECE6A'; SuccessBg = '#1C361E'; InfoFg = '#7DCFFF'; InfoBg = '#17344A'
@@ -11967,10 +19191,10 @@ $script:Themes = @{
     'Catppuccin' = @{
         AccentBrush   = '#CBA6F7'; AccentHover = '#B48EE8'; AccentPress = '#9B74D4'; AccentFg = '#181825'
         SurfaceBrush  = '#1E1E2E'; SidebarBrush = '#181825'; CardBrush = '#26263A'
-        ListBrush     = '#1E1E2E'; TextPrimary = '#CDD6F4'; TextSecondary = '#A6ADC8'
-        TextDisabled  = '#7F849C'; RowAlt = '#252538'; BorderColor = '#45475A'
+        ListBrush     = '#1E1E2E'; TextPrimary = '#D6DEF7'; TextSecondary = '#BAC2DE'
+        TextDisabled  = '#9399B2'; RowAlt = '#252538'; BorderColor = '#45475A'
         InputBg       = '#181825'; InputBorder = '#585B70'; HeaderBg = '#181825'
-        MenuBg        = '#1E1E2E'; MenuHover = '#313244'; TitleBarBg = '#181825'; TitleBarFg = '#CDD6F4'
+        MenuBg        = '#1E1E2E'; MenuHover = '#313244'; TitleBarBg = '#181825'; TitleBarFg = '#D6DEF7'
         NavSelectedBg = '#313244'; UpdateRowBg = '#1CCBA6F7'; ScrollThumb = '#585B70'
         DangerFg      = '#F38BA8'; DangerBg = '#421726'; WarningFg = '#F9E2AF'; WarningBg = '#3A321B'
         SuccessFg     = '#A6E3A1'; SuccessBg = '#193B25'; InfoFg = '#89B4FA'; InfoBg = '#1A3052'
@@ -11978,12 +19202,12 @@ $script:Themes = @{
     'GitHub Dark' = @{
         AccentBrush   = '#58A6FF'; AccentHover = '#79C0FF'; AccentPress = '#2F81F7'; AccentFg = '#010409'
         SurfaceBrush  = '#0D1117'; SidebarBrush = '#010409'; CardBrush = '#161B22'
-        ListBrush     = '#0D1117'; TextPrimary = '#E6EDF3'; TextSecondary = '#8B949E'
-        TextDisabled  = '#6E7681'; RowAlt = '#141920'; BorderColor = '#30363D'
+        ListBrush     = '#0D1117'; TextPrimary = '#E6EDF3'; TextSecondary = '#A8B1BC'
+        TextDisabled  = '#8B949E'; RowAlt = '#141920'; BorderColor = '#30363D'
         InputBg       = '#010409'; InputBorder = '#30363D'; HeaderBg = '#010409'
         MenuBg        = '#161B22'; MenuHover = '#21262D'; TitleBarBg = '#010409'; TitleBarFg = '#E6EDF3'
         NavSelectedBg = '#1F2937'; UpdateRowBg = '#1C58A6FF'; ScrollThumb = '#30363D'
-        DangerFg      = '#FF7B72'; DangerBg = '#451518'; WarningFg = '#D29922'; WarningBg = '#382B12'
+        DangerFg      = '#FF7B72'; DangerBg = '#451518'; WarningFg = '#E3B341'; WarningBg = '#382B12'
         SuccessFg     = '#7EE787'; SuccessBg = '#123A22'; InfoFg = '#79C0FF'; InfoBg = '#153252'
     }
 }
@@ -12137,6 +19361,44 @@ function Set-AppTheme {
         }
     }
 
+    # WCAG contrast guard across all Theme x TextColorMode combinations
+    try {
+        $ensureResContrast = {
+            param([string]$fgKey, [string[]]$bgKeys, [double]$minRatio)
+            if (-not $window.Resources.Contains($fgKey)) { return }
+            $fb = $window.Resources[$fgKey]
+            if (-not ($fb -is [System.Windows.Media.SolidColorBrush])) { return }
+            $curCol = $fb.Color
+            $changed = $false
+            foreach ($bk in $bgKeys) {
+                $bgCol = Get-ThemeResourceColor $bk $(if ($isLight) { '#FFFFFF' } else { '#1E1E22' })
+                $adj = Resolve-ContrastColor $curCol $bgCol $minRatio
+                if ($adj -ne $curCol) { $curCol = $adj; $changed = $true }
+            }
+            if ($changed) {
+                $nb = [System.Windows.Media.SolidColorBrush]::new($curCol)
+                $nb.Freeze()
+                $window.Resources[$fgKey] = $nb
+            }
+        }
+        if ($toneMode -eq 'HighContrast') {
+            $hcDis = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($(if ($isLight) { '#4A4A52' } else { '#A8AEBC' })))
+            $hcDis.Freeze()
+            $window.Resources['TextDisabled'] = $hcDis
+        }
+        & $ensureResContrast 'TextPrimary'   @('CardBrush','SurfaceBrush','ListBrush') 7.0
+        & $ensureResContrast 'TextPrimary'   @('NavSelectedBg','MenuHover') 5.5
+        & $ensureResContrast 'TextSecondary' @('CardBrush','SurfaceBrush','ListBrush') 4.8
+        & $ensureResContrast 'TextSecondary' @('MenuHover','NavSelectedBg','SidebarBrush') 4.2
+        & $ensureResContrast 'TextDisabled'  @('CardBrush','SurfaceBrush') 3.2
+        & $ensureResContrast 'TitleBarFg'    @('TitleBarBg') 6.0
+        & $ensureResContrast 'AccentFg'      @('AccentBrush') 4.5
+        & $ensureResContrast 'DangerFg'      @('DangerBg','CardBrush') 4.5
+        & $ensureResContrast 'WarningFg'     @('WarningBg','CardBrush') 4.5
+        & $ensureResContrast 'SuccessFg'     @('SuccessBg','CardBrush') 4.5
+        & $ensureResContrast 'InfoFg'        @('InfoBg','CardBrush') 4.5
+    } catch {}
+
     # Window background matches SidebarBrush / TitleBarBg behind the curved top-left main surface
     try {
         $bgBrush = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($palette.SidebarBrush))
@@ -12220,17 +19482,17 @@ function Set-AppTheme {
         foreach ($pkg in $script:WingetAllPackages) {
             try {
                 if ($pkg.HasUpdate) {
-                    $pkg.RowStatusBg = $palette.WarningBg
-                    $pkg.RowStatusFg = $palette.WarningFg
+                    $pkg.RowStatusBg = Get-ThemeResourceHex 'WarningBg' $palette.WarningBg
+                    $pkg.RowStatusFg = Get-ThemeResourceHex 'WarningFg' $palette.WarningFg
                 } elseif ($pkg.RowStatus -match 'FAIL|HATA|✘|✗') {
-                    $pkg.RowStatusBg = $palette.DangerBg
-                    $pkg.RowStatusFg = $palette.DangerFg
+                    $pkg.RowStatusBg = Get-ThemeResourceHex 'DangerBg' $palette.DangerBg
+                    $pkg.RowStatusFg = Get-ThemeResourceHex 'DangerFg' $palette.DangerFg
                 } elseif ($pkg.RowStatus -match 'Hidden|Gizli') {
-                    $pkg.RowStatusBg = $palette.BorderColor
-                    $pkg.RowStatusFg = $palette.TextSecondary
+                    $pkg.RowStatusBg = Get-ThemeResourceHex 'MenuHover' $palette.MenuHover
+                    $pkg.RowStatusFg = Get-ThemeResourceHex 'TextSecondary' $palette.TextSecondary
                 } elseif ($pkg.RowStatus) {
-                    $pkg.RowStatusBg = $palette.SuccessBg
-                    $pkg.RowStatusFg = $palette.SuccessFg
+                    $pkg.RowStatusBg = Get-ThemeResourceHex 'SuccessBg' $palette.SuccessBg
+                    $pkg.RowStatusFg = Get-ThemeResourceHex 'SuccessFg' $palette.SuccessFg
                 }
             } catch {}
         }
@@ -12353,6 +19615,7 @@ $btnFetch.Add_Click({
     $script:LastInstalledLaunchTarget = $null
     if ($btnLaunchApp) { $btnLaunchApp.Visibility = 'Collapsed' }
 
+    Clear-FetchPaidWarning
     Set-Status ($script:Strings[$script:Lang].StatusFetch)
     $progMain.Value = 0
     $progMain.IsIndeterminate = $true
@@ -12384,7 +19647,7 @@ $btnFetch.Add_Click({
                 $script:Packages.Add($item)
             }
             Apply-FetchFilter
-            Set-Status ((T 'FetchFoundMsg') -f $script:Packages.Count, $arch, $ring)
+            Set-StatusLocalized 'FetchFoundMsg' @($script:Packages.Count, $arch, $ring)
         } catch {
             Set-Status "Error: $($_.Exception.Message)"
         } finally {
@@ -12410,7 +19673,7 @@ $btnFetch.Add_Click({
         } else { 'Retail' }
 
         $script:fetchJob = Start-Job -ScriptBlock {
-            param($fetchUrl, $arch, $ring, $qType, $qVal)
+            param($fetchUrl, $arch, $ring, $qType, $qVal, $uiLang, $paidCheckCode)
             Add-Type -AssemblyName System.Web -ErrorAction SilentlyContinue
             [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 
@@ -12446,6 +19709,18 @@ $btnFetch.Add_Click({
                 UsedType      = ''
                 UsedRing      = ''
                 ResolvedId    = ''
+                PaidChecked   = $false
+                IsPaid        = $false
+                PaidPrice     = 0.0
+                PaidCurrency  = ''
+                PaidPriceText = ''
+                PaidHasTrial  = $false
+                PaidTitle     = ''
+                PaidProductId = ''
+                PaidPfn       = ''
+                PaidMarket    = ''
+                PaidSource    = ''
+                PaidDiag      = ''
                 Error         = $null
             }
 
@@ -12470,6 +19745,21 @@ $btnFetch.Add_Click({
 
                 $links = [regex]::Matches($html, '<a[^>]*href="([^"]*)"[^>]*>([^<]*)</a>')
                 $envelope.RawLinkCount = $links.Count
+
+                # rg-adguard zaman zaman geçici olarak 0 link döndürür (hız sınırı / anlık hata).
+                # Aynı kanal için 2 kez daha dene. / rg-adguard sometimes returns 0 links
+                # transiently; retry the same ring up to 2 more times.
+                for ($retry = 0; $retry -lt 2 -and $links.Count -eq 0; $retry++) {
+                    Start-Sleep -Milliseconds 1500
+                    try {
+                        $htmlR  = Invoke-RgAdguard -FetchUrl $actualUrl -Type $ftype -Ring $ringVal
+                        $linksR = [regex]::Matches($htmlR, '<a[^>]*href="([^"]*)"[^>]*>([^<]*)</a>')
+                        if ($linksR.Count -gt 0) {
+                            $html = $htmlR; $links = $linksR
+                            $envelope.HtmlLen = $html.Length; $envelope.RawLinkCount = $links.Count
+                        }
+                    } catch {}
+                }
 
                 # Retail fallback when non-Retail returns 0 links
                 if ($links.Count -eq 0 -and $ringVal -ne 'Retail') {
@@ -12521,7 +19811,7 @@ $btnFetch.Add_Click({
                     elseif ($fn -match '(\d+(?:\.\d+){1,3})') { try { $ver = [Version]$Matches[1] } catch {} }
 
                     $isBundle = $fn -match '\.(appxbundle|msixbundle)$'
-                    $isDep    = (-not $isInstaller) -and ($baseName -match 'VCLibs|NET\.Native|WinJS|UI\.Xaml|WinAppRuntime|WindowsAppRuntime')
+                    $isDep    = (-not $isInstaller) -and ($baseName -match 'VCLibs|NET\.Native|NET\.CoreRuntime|WinJS|UI\.Xaml|WinAppRuntime|WindowsAppRuntime|Services\.Store\.Engagement|DirectXRuntime|Advertising\.Xaml|PlayReadyClient')
 
                     $size = 0L
                     $approxSize = 0L
@@ -12566,13 +19856,38 @@ $btnFetch.Add_Click({
 
                 $envelope.Items     = $rawList.ToArray()
                 $envelope.LinkCount = $rawList.Count
+
+                # Best-effort Microsoft Store paid-license check (flat scalar fields for lossless Start-Job deserialization)
+                $mainStoreItems = @($rawList | Where-Object { -not $_.IsDep -and -not $_.IsInstaller })
+                if ($mainStoreItems.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($paidCheckCode)) {
+                    try {
+                        $paidSb  = [scriptblock]::Create($paidCheckCode)
+                        $paidRes = & $paidSb ([string]$fetchUrl) ([string]$qType) ([string]$qVal) ([string]$mainStoreItems[0].FileName) ([string]$uiLang)
+                        if ($paidRes) {
+                            $envelope.PaidChecked   = [bool]$paidRes.PaidChecked
+                            $envelope.IsPaid        = [bool]$paidRes.IsPaid
+                            $envelope.PaidPrice     = [double]$paidRes.Price
+                            $envelope.PaidCurrency  = [string]$paidRes.Currency
+                            $envelope.PaidPriceText = [string]$paidRes.PriceText
+                            $envelope.PaidHasTrial  = [bool]$paidRes.HasTrial
+                            $envelope.PaidTitle     = [string]$paidRes.Title
+                            $envelope.PaidProductId = [string]$paidRes.ProductId
+                            $envelope.PaidPfn       = [string]$paidRes.Pfn
+                            $envelope.PaidMarket    = [string]$paidRes.Market
+                            $envelope.PaidSource    = [string]$paidRes.Source
+                            $envelope.PaidDiag      = [string]$paidRes.Diag
+                        }
+                    } catch {
+                        $envelope.PaidDiag = $_.Exception.Message
+                    }
+                }
             }
             catch {
                 $envelope.Error = $_.Exception.Message
             }
 
             return $envelope
-        } -ArgumentList $resolvedUrl, $arch, $ring, $resolvedQuery.Type, $resolvedQuery.Value
+        } -ArgumentList $resolvedUrl, $arch, $ring, $resolvedQuery.Type, $resolvedQuery.Value, $script:Lang, $script:StorePaidCheckScript.ToString()
 
         $script:fetchTimer = New-Object System.Windows.Threading.DispatcherTimer
         $script:fetchTimer.Interval = [TimeSpan]::FromMilliseconds(400)
@@ -12616,9 +19931,9 @@ $btnFetch.Add_Click({
                 if ($rawResults.Count -eq 0) {
                     $diag = "No packages found. HTML=$($envelope.HtmlLen) bytes, raw links=$($envelope.RawLinkCount), type=$($envelope.UsedType), ring=$($envelope.UsedRing)"
                     if ($envelope.HtmlLen -eq 0) {
-                        $diag = if ($script:Lang -eq 'TR') { 'rg-adguard boş yanıt döndürdü. Bağlantıyı veya ağı kontrol edin.' } else { 'rg-adguard returned empty response. Check URL/network.' }
+                        $diag = (T 'RgEmptyResponse')
                     } elseif ($envelope.RawLinkCount -eq 0) {
-                        $diag = if ($script:Lang -eq 'TR') { 'Bu URL/kanal için paket bulunamadı. Farklı kanal deneyin.' } else { 'rg-adguard found no packages for this URL/ring. Try different ring or verify URL.' }
+                        $diag = (T 'RgNoPackages')
                     }
                     & $handleFetchFailure $diag
                     return
@@ -12647,6 +19962,15 @@ $btnFetch.Add_Click({
 
                 $selArch = if ($cmbArch.SelectedItem) { $cmbArch.SelectedItem.Content.ToString() } else { 'x64' }
                 $archPattern = "_$([regex]::Escape($selArch))(?=[_.])"
+                # Mimari uyumluluğu: dosya adında mimari token'ı yoksa her mimariye uyar;
+                # token varsa yalnızca seçili mimari veya _neutral kabul edilir.
+                # / Arch compatibility: files without an arch token match any arch;
+                #   tokenized files only count for the selected arch or _neutral.
+                $archTokenPat = '_(?:x64|x86|arm64|arm|neutral)(?=[_.])'
+                $isArchOk = {
+                    $fn = [string]$_.FileName
+                    ($fn -notmatch $archTokenPat) -or ($fn -match $archPattern) -or ($fn -match '_neutral(?=[_.])')
+                }
 
                 $mainCandidates = New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.Generic.List[object]]'
                 $depCandidates  = New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.Generic.List[object]]'
@@ -12676,72 +20000,103 @@ $btnFetch.Add_Click({
                     $bundleEntries    = @($pkgEntries | Where-Object { $_.IsBundle })
                     $innerEntries     = @($pkgEntries | Where-Object { -not $_.IsBundle })
 
-                    $matchList = @($innerEntries | Where-Object { $_.FileName -match $archPattern })
-                    if ($matchList.Count -eq 0) { $matchList = @($innerEntries | Where-Object { $_.FileName -match '_neutral(?=[_.])' }) }
-                    if ($matchList.Count -eq 0) { $matchList = @($innerEntries) }
+                    # Arch filtresi bundle ve installer (.exe/.msi) kayıtlarına da uygulanır.
+                    # Seçili mimariyle uyuşmayan dosyalar artık diğer mimarilere düşmez;
+                    # hiçbiri uymazsa grup atlanır ve sonunda "mimari için paket yok" uyarısı çıkar.
+                    # / Arch filter applies to bundles and installers too. Non-matching files no
+                    #   longer fall back to other arches; if nothing matches the group is skipped
+                    #   and a "no packages for this arch" warning is shown at the end.
+                    $archBundles    = @($bundleEntries    | Where-Object $isArchOk)
+                    $archInstallers = @($installerEntries | Where-Object $isArchOk)
+                    $matchList      = @($innerEntries     | Where-Object $isArchOk)
 
-                    $selectedInner   = @()
-                    $selectedBundles = @()
-                    $anchorVer       = $null
-                    if ($bundleEntries.Count -gt 0) {
-                        $innerVerSet    = @($innerEntries | ForEach-Object { $_.Version }) | Select-Object -Unique
-                        $matchedBundles = @($bundleEntries | Where-Object { $innerVerSet -contains $_.Version })
-                        $anchorPool     = if ($matchedBundles.Count -gt 0) { $matchedBundles } else { $bundleEntries }
-
-                        $modernPool = @($anchorPool | Where-Object { $_.Version.Major -lt 2000 })
-                        $legacyPool = @($anchorPool | Where-Object { $_.Version.Major -ge 2000 })
-                        if ($modernPool.Count -gt 0 -and $legacyPool.Count -gt 0) {
-                            if ($modernPool.Count -gt $legacyPool.Count) {
-                                $anchorPool = $modernPool
-                            } elseif ($legacyPool.Count -gt $modernPool.Count) {
-                                $anchorPool = $legacyPool
-                            } else {
-                                $legacyTopMajor = ($legacyPool | Sort-Object Version -Descending | Select-Object -First 1).Version.Major
-                                $anchorPool = if ($legacyTopMajor -ge 2024) { $legacyPool } else { $modernPool }
-                            }
-                        }
-
-                        $anchorVer       = ($anchorPool | Sort-Object Version -Descending | Select-Object -First 1).Version
-                        $selectedBundles = @($bundleEntries | Where-Object { $_.Version -eq $anchorVer })
-                        $selectedInner   = @($matchList   | Where-Object { $_.Version -eq $anchorVer })
-                    } elseif ($matchList.Count -gt 0) {
-                        $modernInners = @($matchList | Where-Object { $_.Version.Major -lt 2000 })
-                        $legacyInners = @($matchList | Where-Object { $_.Version.Major -ge 2000 })
-                        $innerPool    = $matchList
-                        if ($modernInners.Count -gt 0 -and $legacyInners.Count -gt 0) {
-                            if ($modernInners.Count -gt $legacyInners.Count) {
-                                $innerPool = $modernInners
-                            } elseif ($legacyInners.Count -gt $modernInners.Count) {
-                                $innerPool = $legacyInners
-                            } else {
-                                $legacyTopMajor = ($legacyInners | Sort-Object Version -Descending | Select-Object -First 1).Version.Major
-                                $innerPool = if ($legacyTopMajor -ge 2024) { $legacyInners } else { $modernInners }
-                            }
-                        }
-                        $anchorVer     = ($innerPool | Sort-Object Version -Descending | Select-Object -First 1).Version
-                        $selectedInner = @($matchList | Where-Object { $_.Version -eq $anchorVer })
+                    # ── v6: bundle + mimariye özel paket BAĞIMSIZ değerlendirilir ─────────
+                    # En güncel bundle VE en güncel mimari-uyumlu (x64/x86/arm64/arm/neutral)
+                    # tekil paket birlikte "LATEST" olarak en üstte listelenir. Hangisi daha
+                    # yeniyse (eşitse bundle) varsayılan olarak işaretlenir. Bundle'ı eski olup
+                    # sadece mimariye özel yeni sürümü olan uygulamalar da doğru çıkar.
+                    # / Latest bundle AND latest arch-compatible single package are listed
+                    #   together as LATEST; the newer one (bundle on tie) is pre-checked.
+                    $pickSchema = {
+                        param($pool)
+                        $pool = @($pool | Where-Object { $_ })
+                        if ($pool.Count -eq 0) { return @() }
+                        $modern = @($pool | Where-Object { $_.Version.Major -lt 2000 })
+                        $legacy = @($pool | Where-Object { $_.Version.Major -ge 2000 })
+                        if ($modern.Count -eq 0) { return $legacy }
+                        if ($legacy.Count -eq 0) { return $modern }
+                        # 1) Paketleme nesli: msix/msixbundle her zaman eski appx/appxbundle'dan yenidir
+                        $modernMsix = @($modern | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+                        $legacyMsix = @($legacy | Where-Object { $_.FileName -match '\.(msix|msixbundle)$' }).Count -gt 0
+                        if ($modernMsix -and -not $legacyMsix) { return $modern }
+                        if ($legacyMsix -and -not $modernMsix) { return $legacy }
+                        # 2) Yalnızca bir tarafta bundle varsa onu seç (örn. eski WP8 1.x appx vs 2019.x appxbundle)
+                        $modernBundle = @($modern | Where-Object { $_.IsBundle }).Count -gt 0
+                        $legacyBundle = @($legacy | Where-Object { $_.IsBundle }).Count -gt 0
+                        if ($modernBundle -and -not $legacyBundle) { return $modern }
+                        if ($legacyBundle -and -not $modernBundle) { return $legacy }
+                        # 3) Legacy yıl-bazlı en yüksek major >= 2024 ise güncel aktif şemadır; aksi halde modern aktiftir
+                        $legacyTopMajor = ($legacy | Sort-Object Version -Descending | Select-Object -First 1).Version.Major
+                        if ($legacyTopMajor -ge 2024) { return $legacy }
+                        return $modern
+                    }
+                    # Aynı sürümde tam mimari eşleşmesi varsa onu, yoksa neutral/tokensiz olanı al
+                    $pickTop = {
+                        param($pool)
+                        $pool = @($pool | Where-Object { $_ })
+                        if ($pool.Count -eq 0) { return @() }
+                        $topV  = ($pool | Sort-Object Version -Descending | Select-Object -First 1).Version
+                        $sameV = @($pool | Where-Object { $_.Version -eq $topV })
+                        $exact = @($sameV | Where-Object { ([string]$_.FileName) -match $archPattern })
+                        if ($exact.Count -gt 0) { return $exact }
+                        return $sameV
                     }
 
-                    $latestVer    = if ($anchorVer) { $anchorVer } else { [Version]'0.0.0.0' }
-                    $olderBundles = @($bundleEntries | Where-Object { $_.Version -ne $anchorVer })
-                    $olderBndlVer = @($olderBundles | ForEach-Object { $_.Version })
-                    $olderInner   = @($matchList     | Where-Object { $_.Version -ne $anchorVer -and ($olderBndlVer -notcontains $_.Version) })
-                    $primaryLatest = if ($selectedBundles.Count -gt 0) { @($selectedBundles) } else { @($selectedInner) }
+                    $allOk = @($archBundles) + @($matchList)
+                    $latestBundles = @(); $latestPkgs = @()
+                    if ($allOk.Count -gt 0) {
+                        $schemaPool    = @(& $pickSchema $allOk)
+                        $latestBundles = @(& $pickTop @($schemaPool | Where-Object { $_.IsBundle }))
+                        $latestPkgs    = @(& $pickTop @($schemaPool | Where-Object { -not $_.IsBundle }))
+                    }
 
-                    $archFiltered = @($primaryLatest) + @($olderBundles) + @($olderInner) + @($installerEntries)
-                    if ($archFiltered.Count -eq 0) { continue }
+                    $bVer = if ($latestBundles.Count -gt 0) { $latestBundles[0].Version } else { $null }
+                    $pVer = if ($latestPkgs.Count -gt 0)    { $latestPkgs[0].Version }    else { $null }
+                    # Tekil paket yalnızca bundle yoksa veya bundle'dan daha yeniyse LATEST olarak gösterilir;
+                    # bundle'dan eski tekil paket (örn. Win8 1.5.x appx) Older versions altına gider.
+                    if ($bVer -and $pVer -and ($pVer -le $bVer)) { $latestPkgs = @() }
+                    $primaryIsBundle = $true
+                    if ($bVer -and $latestPkgs.Count -gt 0) { $primaryIsBundle = ($bVer -ge $pVer) }
+                    elseif ($latestPkgs.Count -gt 0)        { $primaryIsBundle = $false }
 
-                    foreach ($e in ($archFiltered | Sort-Object Version -Descending)) {
-                        $cat = if ($e.Version -eq $latestVer -or $e.IsInstaller) { 'latest' } else { 'old' }
-                        $allItems.Add([PSCustomObject]@{ Entry=$e; Category=$cat })
+                    $latestSet = @($latestBundles) + @($latestPkgs)
+                    $bundleVers = @($archBundles | ForEach-Object { $_.Version })
+                    $olderOnes = @($allOk | Where-Object {
+                        $x = $_
+                        -not ($latestSet | Where-Object { $_.FileName -eq $x.FileName }) -and
+                        # bundle'ın içinde zaten bulunan aynı sürümlü tekil paketleri gizle
+                        -not ((-not $x.IsBundle) -and ($bundleVers -contains $x.Version))
+                    })
+
+                    if (($latestSet.Count + $olderOnes.Count + $archInstallers.Count) -eq 0) { continue }
+
+                    foreach ($e in $latestBundles) {
+                        $allItems.Add([PSCustomObject]@{ Entry=$e; Category='latest'; Checked=$primaryIsBundle;       Rank=$(if ($primaryIsBundle) {0} else {1}) })
+                    }
+                    foreach ($e in $latestPkgs) {
+                        $allItems.Add([PSCustomObject]@{ Entry=$e; Category='latest'; Checked=(-not $primaryIsBundle); Rank=$(if ($primaryIsBundle) {1} else {0}) })
+                    }
+                    foreach ($e in $archInstallers) {
+                        $allItems.Add([PSCustomObject]@{ Entry=$e; Category='latest'; Checked=$true; Rank=2 })
+                    }
+                    foreach ($e in $olderOnes) {
+                        $allItems.Add([PSCustomObject]@{ Entry=$e; Category='old'; Checked=$false; Rank=3 })
                     }
                 }
 
                 foreach ($bn in @($depCandidates.Keys)) {
                     $entries   = @($depCandidates[$bn])
-                    $matchList = @($entries | Where-Object { $_.FileName -match $archPattern })
-                    if ($matchList.Count -eq 0) { $matchList = @($entries | Where-Object { $_.FileName -match '_neutral(?=[_.])' }) }
-                    if ($matchList.Count -eq 0) { $matchList = @($entries) }
+                    $matchList = @($entries | Where-Object $isArchOk)
                     if ($matchList.Count -eq 0) { continue }
 
                     $latestEntry = $matchList | Sort-Object Version -Descending | Select-Object -First 1
@@ -12754,9 +20109,25 @@ $btnFetch.Add_Click({
                 }
 
                 $catOrder = @{ 'latest'=0; 'dep'=1; 'old'=2 }
+                $zeroVer = [Version]'0.0.0.0'
                 $sorted = $allItems | Sort-Object `
                     @{E = { $catOrder[$_.Category] }}, `
+                    @{E = { if ($_.PSObject.Properties['Rank']) { [int]$_.Rank } else { 0 } }}, `
+                    @{E = { [string]$_.Entry.BaseName }}, `
+                    @{E = { if ($_.Category -eq 'old') { $_.Entry.Version } else { $zeroVer } }; Descending = $true}, `
                     @{E = { $_.Entry.FileName }}
+
+                # Seçili mimari için hiç paket yoksa listeyi doldurmadan uyarı ver
+                # / If nothing matches the selected arch, warn instead of listing other arches
+                if ($sorted.Count -eq 0) {
+                    $script:AutoDownloadAfterFetch   = $false
+                    $script:AutoInstallAfterDownload = $false
+                    Apply-FetchFilter
+                    Set-StatusLocalized 'FetchNoArchMsg' @($selArch)
+                    $progMain.IsIndeterminate = $false; $progMain.Value = 0
+                    Hide-Cancel -OpKey 'fetch'
+                    return
+                }
 
                 $resolvedStoreId = ''
                 if ($script:lastFetchedQuery -and -not [string]::IsNullOrWhiteSpace($script:lastFetchedQuery.ProductId)) {
@@ -12765,6 +20136,15 @@ $btnFetch.Add_Click({
                     $resolvedStoreId = [string]$envelope.ResolvedId
                 }
 
+                # Çakışma koruması: sistemde kurulu PackageFamilyName seti (bir kez)
+                $installedPfns = @{}
+                try {
+                    Get-AppxPackage -ErrorAction SilentlyContinue | ForEach-Object {
+                        if ($_.PackageFamilyName) { $installedPfns[$_.PackageFamilyName.ToLowerInvariant()] = $true }
+                    }
+                } catch {}
+
+                $sortIdx = 0
                 foreach ($it in $sorted) {
                     $r   = $it.Entry
                     $cat = $it.Category
@@ -12785,17 +20165,31 @@ $btnFetch.Add_Click({
                     }
 
                     $item = New-Object PackageItem
+                    $item.SortOrder = $sortIdx++
                     $item.FileName  = $r.FileName
                     $item.Version   = $r.Version.ToString()
                     $item.SizeBytes = if ($r.Size -gt 0) { [long]$r.Size } elseif ($r.ApproxSize -gt 0) { -[long]$r.ApproxSize } else { 0L }
                     $item.SizeText  = if ($item.SizeBytes -ne 0) { Format-CompactSize $item.SizeBytes } elseif (-not [string]::IsNullOrWhiteSpace($r.SizeText)) { $r.SizeText } else { '-' }
                     $item.Url       = $r.Url
                     $item.StoreId   = $itemStoreId
-                    $item.IsChecked = ($cat -ne 'old')
+                    $item.IsChecked = if ($it.PSObject.Properties['Checked']) { [bool]$it.Checked } else { ($cat -ne 'old') }
                     $item.Category  = $cat
                     $item.RowFg     = if ($cat -eq 'old') { Get-SecondaryFgBrush } else { Get-PrimaryFgBrush }
                     Initialize-PackageCardMeta $item
                     Set-StatusBadge $item $statusTxt $statusBg $statusFg
+
+                    # Çakışma uyarısı: zaten kurulu paketlere INSTALLED rozeti basılır ama
+                    # seçim kaldırılmaz — en güncel sürüm her zaman otomatik işaretli gelir
+                    # (güncelleme akışı da dahil). Yanlışlıkla kurulum rozet sayesinde fark edilir.
+                    if ($cat -eq 'latest' -and $installedPfns.Count -gt 0) {
+                        $fnSeg = [System.IO.Path]::GetFileNameWithoutExtension([string]$r.FileName) -split '_'
+                        if ($fnSeg.Count -ge 2 -and $fnSeg[-1] -ne '~') {
+                            $pfnCand = "$($fnSeg[0])_$($fnSeg[-1])".ToLowerInvariant()
+                            if ($installedPfns.ContainsKey($pfnCand)) {
+                                Set-StatusBadge $item (T 'BadgeInstalled') '#2A2A30' '#D4D4DA'
+                            }
+                        }
+                    }
                     $script:Packages.Add($item)
 
                     if ($cat -eq 'latest') {
@@ -12806,17 +20200,118 @@ $btnFetch.Add_Click({
                         } elseif ($resolvedStoreId -match '^[A-Za-z0-9.\-]+_[A-Za-z0-9]{8,}$') {
                             Add-IconRequest $item $resolvedStoreId 'pfn' $null
                         }
+                    } else {
+                        # Bağımlılık ve eski sürüm paketleri de özgün simgelerini alsın.
+                        # Dep rozeti yer tutucu kalır; gerçek simge gelince üzerine yazılır.
+                        # / Dependency & older-version rows fetch their own real icon too;
+                        #   the dep badge stays as placeholder until the real icon arrives.
+                        $iconKey = $null; $iconKind = $null
+                        if ($r.IsDep) {
+                            # Bağımlılığın en güncel sürümüyle aynı ikon anahtarını paylaş:
+                            # aynı özgün simge tek istek/önbellekle gelir; her eski sürüm
+                            # için ayrı paket indirilmez.
+                            # / Share the latest dep version's icon key: the same original
+                            #   icon arrives via one request/cache; old versions don't each
+                            #   re-download the whole package for a logo.
+                            if ($script:DepIconKeyMap -and $script:DepIconKeyMap.ContainsKey([string]$r.BaseName)) {
+                                $iconKey = $script:DepIconKeyMap[[string]$r.BaseName]
+                            } else {
+                                $fnParts = [System.IO.Path]::GetFileNameWithoutExtension($r.FileName) -split '_'
+                                if ($fnParts.Count -ge 2) {
+                                    $ph = $fnParts[-1]
+                                    if (-not [string]::IsNullOrWhiteSpace($ph) -and $ph -ne '~') { $iconKey = "$($fnParts[0])_$ph" }
+                                }
+                            }
+                            if ($iconKey) {
+                                $iconKind = 'pfn'
+                                if ($cat -eq 'dep' -and $r.BaseName) { $script:DepIconKeyMap[[string]$r.BaseName] = $iconKey }
+                            } elseif (Get-Command Get-DependencyBadgeIcon -ErrorAction SilentlyContinue) {
+                                $item.Icon = Get-DependencyBadgeIcon ([string]$r.FileName)
+                            }
+                        } else {
+                            # Eski ana-paket sürümleri: latest ile aynı aday zinciri
+                            # / Older main-package versions: same candidate chain as latest
+                            if ($resolvedStoreId -match '^(?i)(?:9[A-Z0-9]{11}|XP[A-Z0-9]{12}|(?=[A-Z0-9]{12}$)(?=.*\d.*\d)[A-Z0-9]{12})$') {
+                                $iconKey = $resolvedStoreId.ToUpperInvariant(); $iconKind = 'id'
+                            } elseif ($itemStoreId -match '^[A-Za-z0-9.\-]+_[A-Za-z0-9]{8,}$') {
+                                $iconKey = $itemStoreId; $iconKind = 'pfn'
+                            } elseif ($resolvedStoreId -match '^[A-Za-z0-9.\-]+_[A-Za-z0-9]{8,}$') {
+                                $iconKey = $resolvedStoreId; $iconKind = 'pfn'
+                            }
+                        }
+                        if ($iconKey) { Add-IconRequest $item $iconKey $iconKind $null -ReplaceIcon }
+                    }
+                }
+
+                # Microsoft.WindowsStore: bu Windows build'ine uymayan sürümlerin
+                # işaretini kaldır, en yeni uyumlu sürümü seç. Bilinen MinOS eşlemesi
+                # (iç manifestten doğrulandı): >=20000→18362, >=12000→16299, diğer→14393.
+                # / Uncheck Store builds needing a newer OS; keep newest compatible.
+                $storePkgs = @($script:Packages | Where-Object {
+                    $_.FileName -match '^Microsoft\.WindowsStore_\d+\.\d+\.\d+\.\d+' -and $_.Url -match '^https?://'
+                })
+                if ($storePkgs.Count -gt 0) {
+                    $curOSBuild = [System.Environment]::OSVersion.Version.Build
+                    $compat = New-Object System.Collections.Generic.List[object]
+                    foreach ($sp in $storePkgs) {
+                        $mv = [regex]::Match([string]$sp.FileName, '^Microsoft\.WindowsStore_(\d+\.\d+\.\d+\.\d+)')
+                        $need = 0; $sv = $null
+                        if ($mv.Success) { try { $sv = [Version]$mv.Groups[1].Value } catch {} }
+                        if ($sv) {
+                            $need = if ($sv -ge [Version]'20000.0.0.0') { 18362 } elseif ($sv -ge [Version]'12000.0.0.0') { 16299 } else { 14393 }
+                        }
+                        if ($need -gt 0 -and $need -gt $curOSBuild) {
+                            $sp.IsChecked = $false
+                            Set-StatusBadge $sp 'INCOMPATIBLE' '#3A3A42' '#F2F2F4'
+                            Add-SessionLog 'INFO' "Store build $($sv) requires OS build $need (current $curOSBuild) — unchecked"
+                        } else {
+                            $compat.Add([PSCustomObject]@{ Item = $sp; Ver = $sv })
+                        }
+                    }
+                    $bestCompat = $compat | Sort-Object @{E={ if ($_.Ver) { $_.Ver } else { [Version]'0.0.0.0' } }; Descending=$true} | Select-Object -First 1
+                    if ($bestCompat -and $bestCompat.Item) {
+                        $bestCompat.Item.IsChecked = $true
+                        Add-SessionLog 'INFO' "Auto-selected compatible Store build: $($bestCompat.Item.FileName)"
                     }
                 }
 
                 Apply-FetchFilter
                 $usedRingDisplay = if (-not [string]::IsNullOrWhiteSpace($envelope.UsedRing)) { $envelope.UsedRing } elseif ($cmbRing.SelectedItem) { $cmbRing.SelectedItem.Content.ToString() } else { 'Retail' }
-                Set-Status ((T 'FetchFoundMsg') -f $script:Packages.Count, $selArch, $usedRingDisplay)
+                if ($envelope.PSObject.Properties['PaidChecked']) {
+                    $paidObj = [PSCustomObject]@{
+                        PaidChecked = [bool]$envelope.PaidChecked
+                        IsPaid      = [bool]$envelope.IsPaid
+                        Price       = [double]$envelope.PaidPrice
+                        Currency    = [string]$envelope.PaidCurrency
+                        PriceText   = [string]$envelope.PaidPriceText
+                        HasTrial    = [bool]$envelope.PaidHasTrial
+                        Title       = [string]$envelope.PaidTitle
+                        ProductId   = [string]$envelope.PaidProductId
+                        Pfn         = [string]$envelope.PaidPfn
+                        Market      = [string]$envelope.PaidMarket
+                        Source      = [string]$envelope.PaidSource
+                        Diag        = [string]$envelope.PaidDiag
+                    }
+                    Set-FetchPaidResult $paidObj $resolvedStoreId
+                } else {
+                    Clear-FetchPaidWarning
+                }
+                Set-StatusLocalized 'FetchFoundMsg' @($script:Packages.Count, $selArch, $usedRingDisplay)
                 $progMain.IsIndeterminate = $false; $progMain.Value = 0
                 Hide-Cancel -OpKey 'fetch'
 
                 if ($script:AutoDownloadAfterFetch -and $script:Packages.Count -gt 0) {
-                    $script:AutoDownloadAfterFetch = $false
+                    $script:AutoDownloadAfterFetch  = $false
+                    $script:_suppressPaidPromptOnce = $true
+                    # winget otomatik kurulumu: sadece mevcut mimari + neutral paketleri indir
+                    if ($script:PendingWingetBootstrap) {
+                        $wa = switch ($env:PROCESSOR_ARCHITECTURE) { 'AMD64' { 'x64' } 'x86' { 'x86' } 'ARM64' { 'arm64' } default { 'x64' } }
+                        foreach ($p in $script:Packages) {
+                            if (-not $p.IsChecked) { continue }
+                            $am = [regex]::Match([string]$p.FileName, '(?i)_(x64|x86|arm64|arm|neutral)_')
+                            if ($am.Success -and $am.Groups[1].Value.ToLowerInvariant() -notin @($wa, 'neutral')) { $p.IsChecked = $false }
+                        }
+                    }
                     $window.Dispatcher.BeginInvoke([Action]{
                         $btnDownload.RaiseEvent(
                             [System.Windows.RoutedEventArgs]::new(
@@ -12857,6 +20352,18 @@ $btnDeselectAll.Add_Click({
     foreach ($p in (Get-VisibleFetchPackages)) { $p.IsChecked = $false }
     Update-ActionButtonsState
 })
+if ($btnFetchSelectAll) {
+    $btnFetchSelectAll.Add_Click({
+        foreach ($p in (Get-VisibleFetchPackages)) { $p.IsChecked = $true }
+        Update-ActionButtonsState
+    })
+}
+if ($btnFetchDeselectAll) {
+    $btnFetchDeselectAll.Add_Click({
+        foreach ($p in (Get-VisibleFetchPackages)) { $p.IsChecked = $false }
+        Update-ActionButtonsState
+    })
+}
 $btnDownloadAll.Add_Click({
     if ($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install'))) { return }
     $webItems = @($script:Packages | Where-Object { $_.Url -match '^https?://' })
@@ -12899,6 +20406,7 @@ $script:DependencyPatterns = @(
     'Microsoft\.DirectXRuntime',
     'Microsoft\.Advertising\.Xaml',
     'Microsoft\.NET\.CoreRuntime',
+    'Microsoft\.Media\.PlayReadyClient',
     'Microsoft\.WinJS\.'
 )
 
@@ -13047,6 +20555,7 @@ $btnReset.Add_Click({
     $script:lastFetchedQuery      = $null
     if ($btnClearCapsule) { $btnClearCapsule.Visibility = 'Collapsed' }
 
+    Clear-FetchPaidWarning
     # Downloads progress/labels reset
     if ($progDownload) { $progDownload.Value = 0 }
     if ($lblDlPercent) { $lblDlPercent.Text  = '0%' }
@@ -13219,7 +20728,7 @@ if ($lvPackages) {
             $it = $lvPackages.SelectedItem
             if (-not $it) { $lvPackages.ContextMenu.IsOpen = $false; return }
             $isWeb = ($it.Url -match '^https?://')
-            $isBusy = [bool]($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('install')))
+            $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
             if ($ctxCopyUrl)     { $ctxCopyUrl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' } }
             if ($ctxOpenUrl)     { $ctxOpenUrl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' } }
             if ($ctxRetryDl)     { $ctxRetryDl.Visibility     = if ($isWeb) { 'Visible' } else { 'Collapsed' }; $ctxRetryDl.IsEnabled = (-not $isBusy) }
@@ -13447,7 +20956,11 @@ $ctxSelectVer.Add_Click({
         $dgVer.SelectedItem = if ($curRow) { $curRow } else { $rows[0] }
 
         $script:_pickedVersionEntry = $null
-        $bdVerT.Add_MouseLeftButtonDown({ param($s,$e) if ($e.ChangedButton -eq 'Left') { try { $vDlg.DragMove() } catch {} } }.GetNewClosure())
+        $bdVerT.Add_MouseLeftButtonDown({ param($s,$e)
+            if ($e.ChangedButton -eq 'Left' -and -not ($btnVerX -and $btnVerX.IsMouseOver)) {
+                try { $vDlg.DragMove() } catch {}
+            }
+        }.GetNewClosure())
         $btnVerX.Add_Click({ try { $vDlg.Close() } catch {} }.GetNewClosure())
         $btnVerCan.Add_Click({ try { $vDlg.Close() } catch {} }.GetNewClosure())
         $commitChoice = {
@@ -13489,6 +21002,15 @@ $ctxSelectVer.Add_Click({
             $newItem.RowFg     = Get-PrimaryFgBrush
             if ($it.Icon -and $newItem.Category -eq 'latest') { $newItem.Icon = $it.Icon }
             Initialize-PackageCardMeta $newItem
+            if ($picked.IsDep) {
+                $fnParts = [System.IO.Path]::GetFileNameWithoutExtension($picked.FileName) -split '_'
+                if ($fnParts.Count -ge 2) {
+                    $ph = $fnParts[-1]
+                    if (-not [string]::IsNullOrWhiteSpace($ph) -and $ph -ne '~') {
+                        Add-IconRequest $newItem "$($fnParts[0])_$ph" 'pfn' $null -ReplaceIcon
+                    }
+                }
+            }
             if (-not [string]::IsNullOrWhiteSpace($it.DisplayName) -and $newItem.Category -eq 'latest') { $newItem.DisplayName = $it.DisplayName }
             Set-StatusBadge $newItem (T 'BadgeReady') '#26262B' '#C4C4CC'
             $insertIdx = $script:Packages.IndexOf($it)
@@ -13561,6 +21083,7 @@ function Complete-DownloadBatch {
         $script:AutoInstallAfterDownload = $false
         $script:AutoDownloadAfterFetch   = $false
         $script:PendingLegacyUninstall   = $null
+        $script:PendingWingetBootstrap   = $false
         Update-ActionButtonsState
         return
     }
@@ -13603,6 +21126,7 @@ function Complete-DownloadBatch {
     } elseif ($script:AutoInstallAfterDownload) {
         $script:AutoInstallAfterDownload = $false
         $script:PendingLegacyUninstall   = $null
+        $script:PendingWingetBootstrap   = $false
         if ($script:UpdateQueueTotal -gt 0) {
             $window.Dispatcher.BeginInvoke([Action]{ Start-NextUpdateInQueue },
                 [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
@@ -13618,6 +21142,7 @@ function Complete-DownloadBatch {
 }
 
 $btnDownload.Add_Click({
+    if ($script:_checkingPaidNow) { return }
     if ($script:ActiveOpKeys -and ($script:ActiveOpKeys.Contains('download') -or $script:ActiveOpKeys.Contains('fetch') -or $script:ActiveOpKeys.Contains('install'))) { return }
 
     $forceRedownload = $false
@@ -13628,7 +21153,20 @@ $btnDownload.Add_Click({
     } else {
         $sel = @($script:Packages | Where-Object { $_.IsChecked -and $_.Url -match '^https?://' })
     }
+    $suppressPaidPrompt = [bool]$script:_suppressPaidPromptOnce
+    $script:_suppressPaidPromptOnce = $false
     if ($sel.Count -eq 0) { Set-Status (T 'NoDownloadableSel'); return }
+    $hasPaidMainSel = (@($sel | Where-Object { $_.Category -ne 'dep' -and $_.FileName -match '(?i)\.(appx|appxbundle|msix|msixbundle)$' }).Count -gt 0)
+    if (-not $suppressPaidPrompt -and ([int]$script:UpdateQueueTotal) -le 0 -and $hasPaidMainSel -and -not $script:CurrentPaidConfirmed) {
+        if (-not $script:CurrentPaidChecked) {
+            $okEpoch = Invoke-OnDemandPaidCheck -SelectedItems $sel
+            if (-not $okEpoch) { return }
+        }
+        if (-not (Confirm-PaidStoreAction -Action 'Download')) {
+            Set-Status (T 'StatusPaidCancelled')
+            return
+        }
+    }
     if ($btnRetryFailed) { $btnRetryFailed.Visibility = 'Collapsed' }
 
     $dlRoot = if (-not [string]::IsNullOrWhiteSpace($script:DownloadFolder)) {
@@ -14093,7 +21631,7 @@ $btnDownload.Add_Click({
                     $script:dlLastBps = $instBps
                 }
                 if ($script:dlLastBps -gt 0) {
-                    $unitSpd = if ($script:Lang -eq 'TR') { '/sn' } else { '/s' }
+                    $unitSpd = (T 'UnitSpeedSuffix')
                     $script:dlLastSpeedText = (& $script:dlFormatBytes ([long]$script:dlLastBps)) + $unitSpd
                 }
                 $script:dlLastSampleTime  = $now
@@ -14157,7 +21695,8 @@ if ($btnRetryFailed) {
         $failedBadge = (T 'BadgeFailed')
         $failedItems = @($script:Packages | Where-Object { ($_.Status -match 'FAILED|BAŞARISIZ' -or $_.Status -like "$failedBadge*") -and $_.Url -match '^https?://' })
         if ($failedItems.Count -eq 0) {
-            Set-Status (if ($script:Lang -eq 'TR') { 'Tekrarlanacak başarısız öğe yok.' } else { 'No failed items to retry.' })
+            $noRetryMsg = (T 'NoFailedRetry')
+            Set-Status $noRetryMsg
             return
         }
         foreach ($f in $failedItems) {
@@ -14266,6 +21805,62 @@ function Get-PackageManifestInfo {
                 }
             }
         }
+
+        # Bundle'larda PackageDependency iç paketin (iç .msix/.appx) manifestindedir;
+        # AppxBundleManifest.xml yalnızca TargetDeviceFamily taşır. İç zip'i açıp
+        # bağımlılıkları birleştir — yoksa LTSC gibi framework'süz sistemlerde
+        # -DependencyPath üretilmez ve kurulum 0x80073CF3 ile düşer.
+        # / Bundle manifests only carry TargetDeviceFamily; PackageDependency lives in
+        #   each inner package manifest. Open the best-arch inner package and merge deps.
+        if ($r.Dependencies.Count -eq 0 -and $PackageFile.Extension -match 'bundle') {
+            try {
+                if (-not $seen) { $seen = @{} }
+                $archLc = $null
+                try { $archLc = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() } catch {}
+                $innerEntries = @($zip.Entries | Where-Object {
+                    $_.FullName -match '\.(appx|msix)$' -and $_.FullName -notmatch '(?i)(language-|scale-|resources)'
+                })
+                $pickInner = $null
+                if ($archLc) {
+                    $pickInner = $innerEntries | Where-Object { $_.FullName -match "_$([regex]::Escape($archLc))(?=[_.])" } | Select-Object -First 1
+                }
+                if (-not $pickInner) {
+                    $pickInner = $innerEntries | Where-Object { $_.FullName -match '_neutral(?=[_.])' } | Select-Object -First 1
+                }
+                if (-not $pickInner -and $innerEntries.Count -gt 0) { $pickInner = $innerEntries[0] }
+                if ($pickInner) {
+                    $stm = $null; $innerZip = $null; $sr2 = $null
+                    try {
+                        $stm = New-Object System.IO.MemoryStream
+                        $es = $pickInner.Open()
+                        $es.CopyTo($stm); $es.Close()
+                        $stm.Position = 0
+                        $innerZip = New-Object System.IO.Compression.ZipArchive($stm, [System.IO.Compression.ZipArchiveMode]::Read)
+                        $im = $innerZip.Entries | Where-Object { $_.FullName -eq 'AppxManifest.xml' } | Select-Object -First 1
+                        if ($im) {
+                            $sr2 = New-Object System.IO.StreamReader($im.Open())
+                            $ix = [xml]$sr2.ReadToEnd()
+                            foreach ($dn in $ix.SelectNodes("//*[local-name()='PackageDependency']")) {
+                                $dName = $dn.GetAttribute('Name')
+                                $dMinV = $dn.GetAttribute('MinVersion')
+                                if (-not $dName) { continue }
+                                $key = "$dName|$dMinV"
+                                if ($seen.ContainsKey($key)) { continue }
+                                $seen[$key] = $true
+                                $r.Dependencies += [PSCustomObject]@{
+                                    Name       = $dName
+                                    MinVersion = $dMinV
+                                }
+                            }
+                        }
+                    } finally {
+                        if ($sr2) { try { $sr2.Close(); $sr2.Dispose() } catch {} }
+                        if ($innerZip) { try { $innerZip.Dispose() } catch {} }
+                        if ($stm) { try { $stm.Dispose() } catch {} }
+                    }
+                }
+            } catch {}
+        }
     } catch {}
     finally {
         if ($zip) { try { $zip.Dispose() } catch {} }
@@ -14370,11 +21965,7 @@ function Update-InstallStepProgress {
             $Item.ProgressPercent = $clamped
             Set-StatusBadge $Item ("{0}%" -f $clamped) '#26262B' '#C4C4CC'
         }
-        $msg = if ($script:Lang -eq 'TR') {
-            "Kuruluyor ($StepIdx/$StepTotal): $PkgName · %$clamped"
-        } else {
-            "Installing ($StepIdx/$StepTotal): $PkgName · $clamped%"
-        }
+        $msg = [string]::Format((T 'InstallingProgressFmt'), $StepIdx, $StepTotal, $PkgName, $clamped)
         Set-Status $msg
     } else {
         if ($progMain) { $progMain.IsIndeterminate = $true }
@@ -14491,6 +22082,9 @@ function Invoke-AppxCommandWithProgress {
             $out.Reason = if ($errRec.Exception) { $errRec.Exception.Message } else { "$errRec" }
             return $out
         }
+        if ($lastPct -lt 100) {
+            Update-InstallStepProgress -Item $Item -PkgName $PkgName -StepIdx $StepIdx -StepTotal $StepTotal -SubPct 100
+        }
         $out.Success = $true
         return $out
     } catch {
@@ -14499,6 +22093,135 @@ function Invoke-AppxCommandWithProgress {
     } finally {
         if ($ps) { try { $ps.Dispose() } catch {} }
     }
+}
+
+function Wait-AppxPackageReady {
+    param([string]$PackageName, [int]$TimeoutSec = 15)
+    if ([string]::IsNullOrWhiteSpace($PackageName)) { return $false }
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try { $ap = @(Get-AppxPackage -Name $PackageName -ErrorAction Stop) | Select-Object -First 1 } catch { $ap = $null }
+        if ($ap -and $ap.Status -eq 'Ok') {
+            $depsOk = $true
+            foreach ($d in @($ap.Dependencies)) {
+                if ($d.Status -ne 'Ok') { $depsOk = $false; break }
+            }
+            if ($depsOk) { return $true }
+        }
+        for ($w = 0; $w -lt 5 -and (Get-Date) -lt $deadline; $w++) {
+            Invoke-DispatcherPump
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    return $false
+}
+
+function Select-BestDependencyCandidate {
+    param($Candidates, [Version]$MinVersion, [string]$Arch)
+    $list = @($Candidates | Where-Object { $_ -and $_.FileName -and $_.Url })
+    if ($list.Count -eq 0) { return $null }
+    $minV = if ($MinVersion) { $MinVersion } else { [Version]'0.0.0.0' }
+    $archLc = if ($Arch) { $Arch.ToLowerInvariant() } else { '' }
+    $archTok = '_(?:x64|x86|arm64|arm|neutral)(?=[_.])'
+    $scored = foreach ($c in $list) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension([string]$c.FileName)
+        $parts = $base -split '_'
+        if ($parts.Count -lt 2) { continue }
+        $cv = $null
+        try { $cv = [Version]$parts[1] } catch { continue }
+        if ($cv -lt $minV) { continue }
+        $fn = [string]$c.FileName
+        $archScore = 0
+        if ($fn -match $archTok) {
+            if (-not $archLc -or $archLc -eq 'neutral') {
+                if ($fn -match '_neutral(?=[_.])') { $archScore = 1 } else { continue }
+            } elseif ($fn -match "_$([regex]::Escape($archLc))(?=[_.])") {
+                $archScore = 2
+            } elseif ($fn -match '_neutral(?=[_.])') {
+                $archScore = 1
+            } else { continue }
+        } else { $archScore = 1 }
+        [PSCustomObject]@{ FileName = $fn; Url = [string]$c.Url; Version = $cv; ArchScore = $archScore }
+    }
+    $best = @($scored) | Sort-Object @{E={$_.ArchScore}; Descending=$true}, @{E={$_.Version}; Descending=$true} | Select-Object -First 1
+    return $best
+}
+
+function Get-RemoteDependencyListing {
+    param([string]$Pfn)
+    if ([string]::IsNullOrWhiteSpace($Pfn)) { return @() }
+    try {
+        $body = "type=PackageFamilyName&url=$([Uri]::EscapeDataString($Pfn))&ring=Retail&lang=en-US"
+        $bb   = [System.Text.Encoding]::UTF8.GetBytes($body)
+        $req  = [System.Net.HttpWebRequest]::Create('https://store.rg-adguard.net/api/GetFiles')
+        $req.Method = 'POST'; $req.ContentType = 'application/x-www-form-urlencoded'
+        $req.ContentLength = $bb.Length; $req.Timeout = 30000
+        $req.UserAgent = 'Mozilla/5.0'; $req.Referer = 'https://store.rg-adguard.net/'
+        $rs = $req.GetRequestStream(); $rs.Write($bb, 0, $bb.Length); $rs.Close()
+        $resp = $req.GetResponse()
+        $html = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd()
+        $resp.Close()
+        $out = New-Object System.Collections.Generic.List[object]
+        foreach ($m in [regex]::Matches($html, '<a[^>]*href="([^"]*)"[^>]*>([^<]*)</a>')) {
+            $fn  = [System.Net.WebUtility]::HtmlDecode($m.Groups[2].Value.Trim())
+            $url = [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value.Trim())
+            if ($fn -match '\.(appx|appxbundle|msix|msixbundle)$' -and $fn -notmatch 'BlockMap|\.eappx|\.emsix') {
+                $out.Add([PSCustomObject]@{ FileName = $fn; Url = $url })
+            }
+        }
+        return $out.ToArray()
+    } catch { return @() }
+}
+
+function Save-RemotePackageFile {
+    param([string]$Url, [string]$FileName, [string]$DestDir)
+    if ([string]::IsNullOrWhiteSpace($Url) -or [string]::IsNullOrWhiteSpace($FileName) -or [string]::IsNullOrWhiteSpace($DestDir)) { return $null }
+    if (-not (Test-Path -LiteralPath $DestDir)) { New-Item -ItemType Directory -Path $DestDir -Force | Out-Null }
+    $dest = Join-Path $DestDir $FileName
+    if (Test-Path -LiteralPath $dest) { return (Get-Item -LiteralPath $dest) }
+    Set-Status "Downloading dependency: $FileName"
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $dest -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
+    } catch {
+        try {
+            $wc = New-Object System.Net.WebClient
+            $wc.DownloadFile($Url, $dest)
+        } catch {
+            try { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue } catch {}
+            return $null
+        }
+    }
+    if (Test-Path -LiteralPath $dest) { return (Get-Item -LiteralPath $dest) }
+    return $null
+}
+
+function Resolve-StoreDependencyFile {
+    param([string]$DepName, [Version]$MinVersion, [string]$Arch, [string]$DestDir)
+    if ([string]::IsNullOrWhiteSpace($DepName) -or [string]::IsNullOrWhiteSpace($DestDir)) { return $null }
+    $minV = if ($MinVersion) { $MinVersion } else { [Version]'0.0.0.0' }
+
+    # 1) Fetch listesinde zaten bulunan bağımlılık satırı (URL hazır)
+    $fetched = @($script:Packages | Where-Object {
+        $_.Url -match '^https?://' -and $_.FileName -and
+        ([string]$_.FileName).StartsWith($DepName + '_', [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    $pick = Select-BestDependencyCandidate -Candidates $fetched -MinVersion $minV -Arch $Arch
+    if ($pick) {
+        $f = Save-RemotePackageFile -Url $pick.Url -FileName $pick.FileName -DestDir $DestDir
+        if ($f) { return $f }
+    }
+
+    # 2) Store'da PackageFamilyName ile sorgula (Microsoft framework'leri 8wekyb3d8bbwe yayıncılı)
+    if ($DepName -match '^Microsoft\.') {
+        $remote = @(Get-RemoteDependencyListing -Pfn "$DepName`_8wekyb3d8bbwe" | Where-Object {
+            ([string]$_.FileName).StartsWith($DepName + '_', [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        $pick2 = Select-BestDependencyCandidate -Candidates $remote -MinVersion $minV -Arch $Arch
+        if ($pick2) {
+            return (Save-RemotePackageFile -Url $pick2.Url -FileName $pick2.FileName -DestDir $DestDir)
+        }
+    }
+    return $null
 }
 
 function Resolve-InstalledAppLaunchTarget {
@@ -14513,7 +22236,7 @@ function Resolve-InstalledAppLaunchTarget {
 
     $fileName = if ($PkgFile) { $PkgFile.Name } elseif ($Item) { [string]$Item.FileName } else { '' }
     if ([string]::IsNullOrWhiteSpace($fileName)) { return $null }
-    if ($fileName -match 'Microsoft\.(NET\.Native|VCLibs|UI\.Xaml|WinJS|WindowsAppRuntime|WinAppRuntime|DirectXRuntime|Advertising\.Xaml)') {
+    if ($fileName -match 'Microsoft\.(NET\.Native|NET\.CoreRuntime|VCLibs|UI\.Xaml|WinJS|WindowsAppRuntime|WinAppRuntime|DirectXRuntime|Advertising\.Xaml|Services\.Store\.Engagement|Media\.PlayReadyClient)') {
         return $null
     }
 
@@ -14752,6 +22475,7 @@ $script:AppxErrors = @{
         '800B0100'='No signature present'
         '800B0109'='Untrusted root certificate'
         '800B010A'='Certificate chain error'
+        '803F8001'='No valid Microsoft Store license found for this account (paid or unclaimed app)'
     }
     TR = @{
         '80070002'='Dosya veya yol bulunamadı'
@@ -14789,6 +22513,7 @@ $script:AppxErrors = @{
         '800B0100'='İmza mevcut değil'
         '800B0109'='Güvenilmeyen kök sertifikası'
         '800B010A'='Sertifika zinciri hatası'
+        '803F8001'='Bu hesapta geçerli Microsoft Store lisansı bulunamadı (ücretli veya hesaba eklenmemiş uygulama)'
     }
 }
 
@@ -14797,7 +22522,7 @@ function Resolve-AppxInstallError {
     param([string]$Msg, [string]$PackagePath = '')
     # Gerçek mesajı dön / Return real message
     if ($PackagePath -and $PackagePath -match '\.(exe|msi)$') {
-        $prefix = if ($script:Lang -eq 'TR') { 'Yükleyici Hatası' } else { 'Installer Error' }
+        $prefix = (T 'InstallerErrorPrefix')
         $shortMsg = if ($Msg.Length -gt 120) { $Msg.Substring(0, 120) + '...' } else { $Msg }
         return "${prefix}: $shortMsg"
     }
@@ -14808,7 +22533,7 @@ function Resolve-AppxInstallError {
         $code = $matches[1].ToUpper()
     }
 
-    $failPrefix = if ($script:Lang -eq 'TR') { 'Kurulum başarısız' } else { 'Install failed' }
+    $failPrefix = (T 'InstallFailedPrefix')
 
     if ($code) {
         $table = $script:AppxErrors[$script:Lang]
@@ -14845,6 +22570,7 @@ $btnInstall.Add_Click({
     $allFiles = @()
 
     # 0) Per-card single-file install override (from Downloads tab)
+    $isSingleDownloadOverride = ($script:OverrideInstallFiles -and @($script:OverrideInstallFiles).Count -gt 0)
     if ($script:OverrideInstallFiles -and @($script:OverrideInstallFiles).Count -gt 0) {
         $allFiles = @($script:OverrideInstallFiles)
         $script:OverrideInstallFiles = $null
@@ -14906,11 +22632,17 @@ $btnInstall.Add_Click({
         return
     }
 
+    if (-not $isSingleDownloadOverride -and ([int]$script:UpdateQueueTotal) -le 0 -and $script:CurrentPaidAppInfo -and $script:CurrentPaidAppInfo.IsPaid -and -not $script:CurrentPaidConfirmed) {
+        $fetchedMainNames = @($script:Packages | Where-Object { $_.Category -ne 'dep' -and $_.Url -match '^https?://' } | ForEach-Object { $_.FileName })
+        $hasPaidStoreFile = (@($allFiles | Where-Object { $_.Extension -match '(?i)^\.(appx|appxbundle|msix|msixbundle)$' -and ($fetchedMainNames -contains $_.Name) }).Count -gt 0)
+        if ($hasPaidStoreFile -and -not (Confirm-PaidStoreAction -Action 'Install')) { return }
+    }
+
     # Deferred legacy alias uninstall (executed ONLY after Fetch + Download succeeded!)
     if ($script:PendingLegacyUninstall -and @($script:PendingLegacyUninstall).Count -gt 0) {
         foreach ($leg in @($script:PendingLegacyUninstall)) {
             if ($leg.PackageFamilyName) {
-                $legMsg = if ($script:Lang -eq 'TR') { "Eski sürüm kaldırılıyor: $($leg.AppName)" } else { "Removing legacy version: $($leg.AppName)" }
+                $legMsg = [string]::Format((T 'RemovingLegacyFmt'), $leg.AppName)
                 Set-Status $legMsg
                 Add-SessionLog 'INFO' $legMsg
                 Invoke-DispatcherPump
@@ -14954,7 +22686,7 @@ $btnInstall.Add_Click({
         @(Get-ChildItem -LiteralPath $installRoot -File -Include *.appx,*.msix -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'BlockMap' })
     } else { @() }
 
-    $frameworkPattern = 'Microsoft\.(NET\.Native|VCLibs|UI\.Xaml|WinJS|WindowsAppRuntime|WinAppRuntime)'
+    $frameworkPattern = 'Microsoft\.(NET\.Native|NET\.CoreRuntime|VCLibs|UI\.Xaml|WinJS|WindowsAppRuntime|WinAppRuntime|DirectXRuntime|Advertising\.Xaml|Services\.Store\.Engagement|Media\.PlayReadyClient)'
     $bundles    = @($allFiles | Where-Object { $_.Name -match '\.(appxbundle|msixbundle)$' })
     $singles    = @($allFiles | Where-Object { $_.Name -match '\.(appx|msix)$' -and $_.Name -notmatch 'BlockMap' })
     $installers = @($allFiles | Where-Object { $_.Name -match '\.(exe|msi)$' })
@@ -14989,6 +22721,35 @@ $btnInstall.Add_Click({
     $script:LastInstalledLaunchTarget = $null
     if ($btnLaunchApp) { $btnLaunchApp.Visibility = 'Collapsed' }
 
+    # Microsoft.WindowsStore kurulumu öncesi gerekli servisleri kontrol et.
+    # LTSC/debloat araçları bunları kapatabilir; Store açılmazsa ilk şüpheli budur.
+    # / Pre-flight service check before installing the Store itself.
+    if (@($installQueue | Where-Object { $_.Name -match '^Microsoft\.WindowsStore_' }).Count -gt 0) {
+        $svcNames = 'InstallService','wuauserv','AppXSvc','CDPSvc','BFE','mpssvc'
+        $stoppedSvcs = @()
+        foreach ($sn in $svcNames) {
+            $svc = Get-Service -Name $sn -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -ne 'Running') { $stoppedSvcs += $sn }
+        }
+        if ($stoppedSvcs.Count -gt 0) {
+            $svcMsg = [string]::Format((T 'StoreServicesStoppedMsg'), ($stoppedSvcs -join ', '))
+            $svcRes = Show-CustomMessageBox -Title 'Microsoft Store' -Icon Warning -Buttons YesNo -Message $svcMsg
+            if ($svcRes -eq 'Yes') {
+                foreach ($sn in $stoppedSvcs) {
+                    try {
+                        Set-Service -Name $sn -StartupType Automatic -ErrorAction Stop
+                        Start-Service -Name $sn -ErrorAction SilentlyContinue
+                        Add-SessionLog 'OK' "Enabled service for Store: $sn"
+                    } catch {
+                        Add-SessionLog 'WARN' "Could not enable service $sn : $($_.Exception.Message)"
+                    }
+                }
+            } else {
+                Add-SessionLog 'WARN' "Store install continuing with stopped services: $($stoppedSvcs -join ', ')"
+            }
+        }
+    }
+
     Add-SessionLog 'INFO' "Starting installation of $total package(s) (AllUsers=$useAllUsers)"
     $progMain.IsIndeterminate = $true
     $progMain.Value = 0
@@ -15022,11 +22783,7 @@ $btnInstall.Add_Click({
                 $requiredBuild = [int](($manifestInfo.MinOSVersion -split '\.')[2])
                 if ($requiredBuild -gt $currentBuild) {
                     $failCnt++
-                    $reason = if ($script:Lang -eq 'TR') {
-                        "Build $requiredBuild gerekli (mevcut: $currentBuild)"
-                    } else {
-                        "Requires build $requiredBuild (current: $currentBuild)"
-                    }
+                    $reason = [string]::Format((T 'RequiresBuildFmt'), $requiredBuild, $currentBuild)
                     if ($item) { Set-StatusBadge $item 'INCOMPATIBLE' '#3A3A42' '#F2F2F4' }
                     $failedDetails.Add("• $($pkgFile.Name)`n  → $reason")
                     Add-HistoryEntry $pkgFile.Name (Format-Size $pkgFile.Length) (T 'BadgeFailed') '#3A3A42' '#F2F2F4'
@@ -15046,8 +22803,13 @@ $btnInstall.Add_Click({
                 if ($dep.MinVersion) { try { $minVer = [Version]$dep.MinVersion } catch {} }
 
                 $candidates = @($depPool | Where-Object {
-                    $bn = ($_.Name -split '_')[0]
-                    $bn -match [regex]::Escape($dep.Name)
+                    # Dosya adının tamamında ara: 'Name_...' öneki. $bn (ilk '_' öncesi)
+                    # kullanılamaz — sonunda '_' olmadığı için desen hiç eşleşmezdi ve
+                    # klasördeki dep dosyaları sessizce missingDeps'e düşüyordu.
+                    # / Match on the full file name: 'Name_...' prefix. Using $bn (text
+                    #   before first '_') never matched — it has no trailing '_' — so
+                    #   dep files sitting in the folder silently fell into missingDeps.
+                    $_.Name -match "^$([regex]::Escape($dep.Name))_"
                 })
                 # Prefer matching architecture if specified
                 if ($candidates.Count -gt 1 -and $pkgArchLc -and $pkgArchLc -ne 'neutral') {
@@ -15067,9 +22829,9 @@ $btnInstall.Add_Click({
                         if (-not $best) { $best = $c }
                     }
                 }
-                if ($best) {
+                if ($best -and $matchedDepPaths -notcontains $best.FullName) {
                     $matchedDepPaths += $best.FullName
-                } else {
+                } elseif (-not $best) {
                     # Check system-installed packages (even if folder had an outdated version!)
                     $installedPkg = @(Get-AppxPackage -Name "*$($dep.Name)*" -ErrorAction SilentlyContinue)
                     $alreadyInstalled = $false
@@ -15082,20 +22844,43 @@ $btnInstall.Add_Click({
                             }
                         } catch {}
                     }
-                    if (-not $alreadyInstalled) { $missingDeps += "$($dep.Name) (>= $minVer)" }
+                    if (-not $alreadyInstalled) { $missingDeps += [PSCustomObject]@{ Name = [string]$dep.Name; MinVersion = $minVer } }
                 }
             }
 
             if ($missingDeps.Count -gt 0) {
-                $depsList = ($missingDeps | ForEach-Object { "  - $_" }) -join "`n"
-                $res = Show-CustomMessageBox -Title (T 'MissingDepsTitle') -Icon Warning -Buttons YesNo `
-                        -Message ((T 'MissingDepsMsg') -f $pkgFile.Name) `
-                        -Details $depsList
-                if ($res -ne 'Yes') {
-                    if ($item) { Set-StatusBadge $item 'CANCELLED (deps)' '#27272A' '#A1A1AA' }
-                    $failCnt++
-                    Add-SessionLog 'WARN' "Skipped $($pkgFile.Name): missing dependencies"
-                    continue
+                # Eksik bağımlılıkları otomatik çöz: önce fetch listesindeki dep satırları,
+                # sonra Store'da PackageFamilyName ile uzak paket listesi.
+                # / Auto-resolve missing deps: fetched dep rows first, then remote Store
+                #   PackageFamilyName lookup. Only truly unresolvable deps reach the prompt.
+                $depDestDir = $null
+                if ($installRoot -and (Test-Path -LiteralPath $installRoot)) { $depDestDir = $installRoot }
+                elseif (-not [string]::IsNullOrWhiteSpace($script:dlPackagePath) -and (Test-Path $script:dlPackagePath)) { $depDestDir = $script:dlPackagePath }
+                if (-not $depDestDir) { $depDestDir = Join-Path ([IO.Path]::GetTempPath()) 'MSAMDeps' }
+
+                $stillMissing = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($md in $missingDeps) {
+                    $depFile = Resolve-StoreDependencyFile -DepName $md.Name -MinVersion $md.MinVersion -Arch $pkgArchLc -DestDir $depDestDir
+                    if ($depFile) {
+                        $matchedDepPaths += $depFile.FullName
+                        $depPool = @($depPool) + $depFile
+                        Add-SessionLog 'OK' "Auto-fetched dependency $($depFile.Name) (>= $($md.MinVersion)) for $($pkgFile.Name)"
+                    } else {
+                        $stillMissing.Add("$($md.Name) (>= $($md.MinVersion))")
+                    }
+                }
+
+                if ($stillMissing.Count -gt 0) {
+                    $depsList = ($stillMissing | ForEach-Object { "  - $_" }) -join "`n"
+                    $res = Show-CustomMessageBox -Title (T 'MissingDepsTitle') -Icon Warning -Buttons YesNo `
+                            -Message ((T 'MissingDepsMsg') -f $pkgFile.Name) `
+                            -Details $depsList
+                    if ($res -ne 'Yes') {
+                        if ($item) { Set-StatusBadge $item 'CANCELLED (deps)' '#27272A' '#A1A1AA' }
+                        $failCnt++
+                        Add-SessionLog 'WARN' "Skipped $($pkgFile.Name): missing dependencies"
+                        continue
+                    }
                 }
             }
 
@@ -15174,6 +22959,8 @@ $btnInstall.Add_Click({
 
             if (-not $installed -and -not $needsElev -and $useAllUsers -and $isAdmin -and -not $script:cancelInstall) {
                 if ($item) { Set-StatusBadge $item 'INSTALLING (Provision)' '#2A2419' '#E7E7EB' }
+                Set-Status $stMsg
+                Invoke-DispatcherPump
                 $provParams = @{ Online=$true; PackagePath=$pkgFile.FullName; SkipLicense=$true; ErrorAction='Stop' }
                 if ($matchedDepPaths.Count -gt 0) { $provParams['DependencyPackagePath'] = [string[]]$matchedDepPaths }
                 $rsRes = Invoke-AppxCommandWithProgress -ScriptBlock { param($p) Add-AppxProvisionedPackage @p | Out-Null } `
@@ -15188,6 +22975,8 @@ $btnInstall.Add_Click({
 
             if (-not $installed -and $useAllUsers -and $isAdmin -and -not $script:cancelInstall) {
                 if ($item) { Set-StatusBadge $item 'INSTALLING (AllUsers)' '#2A2419' '#E7E7EB' }
+                Set-Status $stMsg
+                Invoke-DispatcherPump
                 $auParams = @{
                     Path                      = $pkgFile.FullName
                     ErrorAction               = 'Stop'
@@ -15209,6 +22998,8 @@ $btnInstall.Add_Click({
 
             if (-not $installed -and -not $script:cancelInstall) {
                 if ($item) { Set-StatusBadge $item 'INSTALLING (User)' '#2A2419' '#E7E7EB' }
+                Set-Status $stMsg
+                Invoke-DispatcherPump
                 $usrParams = @{
                     Path                      = $pkgFile.FullName
                     ErrorAction               = 'Stop'
@@ -15243,6 +23034,11 @@ $btnInstall.Add_Click({
                 $item.ProgressPercent = 100
                 Set-StatusBadge $item (T 'BadgeInstalled') '#2A2A30' '#D4D4DA'
             }
+            Invoke-DispatcherPump
+            $readyPkgName = if ($manifestInfo -and $manifestInfo.Identity) { [string]$manifestInfo.Identity.Name } else { ($pkgFile.Name -split '_')[0] }
+            if (-not (Wait-AppxPackageReady -PackageName $readyPkgName -TimeoutSec 15)) {
+                Add-SessionLog 'WARN' "Package provisioning still in progress after install: $($pkgFile.Name)"
+            }
             $lt = Resolve-InstalledAppLaunchTarget -PkgFile $pkgFile -ManifestInfo $manifestInfo -Item $item
             if ($lt) { $script:LastInstalledLaunchTarget = $lt }
             foreach ($dp in $matchedDepPaths) {
@@ -15252,6 +23048,10 @@ $btnInstall.Add_Click({
             }
             Add-HistoryEntry $pkgFile.Name (Format-Size $pkgFile.Length) (T 'BadgeInstalled') '#2A2A30' '#D4D4DA'
             Add-SessionLog 'OK' "Installed $($pkgFile.Name) — $reason"
+
+            if ($pkgFile.Name -match '^Microsoft\.WindowsStore_') {
+                Add-SessionLog 'INFO' "Store installed. For full Store functionality also install: Microsoft.StorePurchaseApp (9NBLGGH4LS1F) and Microsoft.XboxIdentityProvider (9WZDNCRD1HKW) — both are in the ready list."
+            }
 
             if ($script:AppSettings.DeleteAfterInstall) {
                 try {
@@ -15285,8 +23085,111 @@ $btnInstall.Add_Click({
             $btnLaunchApp.Visibility = 'Collapsed'
         }
     }
-    Set-Status (if ($wasInstCancelled) { (T 'OpCancelledMsg') } else { (((T 'InstallResultTitle') + ": {0}/{1}") -f $successCnt, ($successCnt + $failCnt)) })
+    $finalInstStatus = if ($wasInstCancelled) { (T 'OpCancelledMsg') } else { ((T 'InstallResultTitle') + ": {0}/{1}") -f $successCnt, ($successCnt + $failCnt) }
+    Set-Status $finalInstStatus
     Hide-Cancel -OpKey 'install'
+
+    # winget otomatik kurulumu: App Installer indikten sonra algılamayı tekrarla
+    if ($script:PendingWingetBootstrap) {
+        $script:PendingWingetBootstrap = $false
+        $wgOk = $false; $wp = $null
+        for ($i = 0; $i -lt 15 -and -not $wgOk; $i++) {
+            Start-Sleep -Milliseconds 700
+            $wp = Get-WingetPath
+            if ($wp -and (Test-Path $wp)) {
+                try {
+                    $verOut = & $wp --version 2>&1 | Out-String
+                    if ($LASTEXITCODE -eq 0 -and $verOut -match '\d+\.\d+') { $wgOk = $true; break }
+                } catch {}
+                $wp = $null
+            }
+        }
+        if ($wgOk) {
+            $script:WingetExe   = $wp
+            $script:WingetReady = $true
+            if ($lblWingetStatus)  { $lblWingetStatus.Text = (T 'WingetReady') }
+            if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $true }
+            Update-WingetEmptyOverlay
+            if ($NavList -and $NavList.SelectedIndex -eq 2) { Refresh-WingetList }
+            Add-SessionLog 'INFO' "winget bootstrap complete: $wp"
+        } else {
+            # winget kurulu ama lisanssız (LTSC): GitHub release License1.xml + Add-AppxProvisionedPackage dene
+            try {
+                $rel = Invoke-RestMethod 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'StoreAppManager' } -TimeoutSec 30
+                $licAsset = @($rel.assets) | Where-Object { $_.name -match '_License\d*\.xml$' } | Select-Object -First 1
+                if ($licAsset) {
+                    $licDir = Join-Path $env:TEMP 'msam-winget-lic'
+                    New-Item -ItemType Directory -Path $licDir -Force | Out-Null
+                    $licPath = Join-Path $licDir $licAsset.name
+                    Invoke-WebRequest $licAsset.browser_download_url -OutFile $licPath -UseBasicParsing -TimeoutSec 60
+                    $bundle = $null
+                    foreach ($root in @($installRoot, "$env:USERPROFILE\Downloads")) {
+                        if ($root -and (Test-Path $root)) {
+                            $bundle = Get-ChildItem $root -Recurse -Filter 'Microsoft.DesktopAppInstaller*.msixbundle' -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+                            if ($bundle) { break }
+                        }
+                    }
+                    if ($bundle) {
+                        $provScript = Join-Path $env:TEMP 'msam-winget-prov.ps1'
+                        $provOut    = Join-Path $env:TEMP 'msam-winget-prov.txt'
+                        Remove-Item $provOut -Force -ErrorAction SilentlyContinue
+                        $escBundle = $bundle.FullName -replace "'", "''"
+                        $escLic    = $licPath -replace "'", "''"
+                        $escOut    = $provOut -replace "'", "''"
+                        $body = @"
+try {
+    `$r = Add-AppxProvisionedPackage -Online -PackagePath '$escBundle' -LicensePath '$escLic' -ErrorAction Stop
+    "OK `$(`$r.PackageName) `$(`$r.Version)" | Out-File '$escOut' -Encoding utf8
+} catch {
+    `$_.Exception.Message | Out-File '$escOut' -Encoding utf8
+}
+"@
+                        [IO.File]::WriteAllText($provScript, $body, [Text.Encoding]::UTF8)
+                        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                        if ($isAdmin) {
+                            try { & powershell -NoProfile -ExecutionPolicy Bypass -File $provScript } catch {}
+                        } else {
+                            # UAC onayı gerekir — kullanıcıyı önce bilgilendir, sonra onay penceresini tetikle
+                            Add-SessionLog 'INFO' 'Requesting UAC elevation to provision winget license'
+                            Show-CustomMessageBox -Title (T 'AdminTitle') -Icon Info -Buttons OK `
+                                -Message (T 'WingetUacPrompt') | Out-Null
+                            Start-Process powershell -Verb RunAs -WindowStyle Hidden `
+                                -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',"`"$provScript`"") -ErrorAction Stop | Out-Null
+                        }
+                        for ($i = 0; $i -lt 120 -and -not (Test-Path $provOut); $i++) { Start-Sleep -Milliseconds 1000 }
+                        for ($i = 0; $i -lt 15 -and -not $wgOk; $i++) {
+                            Start-Sleep -Milliseconds 700
+                            $wp = Get-WingetPath
+                            if ($wp -and (Test-Path $wp)) {
+                                try {
+                                    $vo = & $wp --version 2>&1 | Out-String
+                                    if ($LASTEXITCODE -eq 0 -and $vo -match '\d+\.\d+') { $wgOk = $true; break }
+                                } catch {}
+                                $wp = $null
+                            }
+                        }
+                    }
+                }
+            } catch {
+                Add-SessionLog 'WARN' "winget license provisioning failed: $($_.Exception.Message)"
+            }
+            if ($wgOk) {
+                $script:WingetExe   = $wp
+                $script:WingetReady = $true
+                if ($lblWingetStatus)  { $lblWingetStatus.Text = (T 'WingetReady') }
+                if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $true }
+                Update-WingetEmptyOverlay
+                if ($NavList -and $NavList.SelectedIndex -eq 2) { Refresh-WingetList }
+                Add-SessionLog 'INFO' "winget license provisioned, winget ready: $wp"
+            } else {
+                $script:WingetReady = $false
+                $script:WingetExe   = $null
+                Update-WingetEmptyOverlay
+                Add-SessionLog 'WARN' 'winget bootstrap finished but winget.exe still not runnable (license?)'
+                Request-WingetAutoRepair
+            }
+        }
+    }
 
     # Update Queue chaining: check $script:UpdateQueueTotal -gt 0 so FINAL app completes cleanly!
     $inUpdateQueue = ($script:UpdateQueue -and $script:UpdateQueue.Count -gt 0) -or ($script:UpdateQueueTotal -gt 0)
@@ -15333,21 +23236,41 @@ $btnInstall.Add_Click({
     }
 })
 
+$script:_launchingApp = $false
 if ($btnLaunchApp) {
     $btnLaunchApp.Add_Click({
-        if ($script:LastInstalledLaunchTarget) {
-            [void](Invoke-LaunchInstalledApp $script:LastInstalledLaunchTarget)
+        $target = $script:LastInstalledLaunchTarget
+        if ($script:_launchingApp -or -not $target) { return }
+        $script:_launchingApp = $true
+        $btnLaunchApp.IsEnabled = $false
+        try {
+            if ($target.PackageName) {
+                [void](Wait-AppxPackageReady -PackageName $target.PackageName -TimeoutSec 8)
+            }
+            [void](Invoke-LaunchInstalledApp $target)
+        } finally {
+            $script:_launchingApp = $false
+            if ($btnLaunchApp) { $btnLaunchApp.IsEnabled = $true }
         }
     })
 }
 if ($ctxLaunchApp) {
     $ctxLaunchApp.Add_Click({
+        if ($script:_launchingApp) { return }
         $it = Get-SelectedItem
         $lt = Resolve-InstalledAppLaunchTarget -Item $it
-        if ($lt) {
-            [void](Invoke-LaunchInstalledApp $lt)
-        } elseif ($script:LastInstalledLaunchTarget) {
-            [void](Invoke-LaunchInstalledApp $script:LastInstalledLaunchTarget)
+        $target = if ($lt) { $lt } else { $script:LastInstalledLaunchTarget }
+        if (-not $target) { return }
+        $script:_launchingApp = $true
+        if ($btnLaunchApp) { $btnLaunchApp.IsEnabled = $false }
+        try {
+            if ($target.PackageName) {
+                [void](Wait-AppxPackageReady -PackageName $target.PackageName -TimeoutSec 8)
+            }
+            [void](Invoke-LaunchInstalledApp $target)
+        } finally {
+            $script:_launchingApp = $false
+            if ($btnLaunchApp) { $btnLaunchApp.IsEnabled = $true }
         }
     })
 }
@@ -15377,9 +23300,18 @@ Load-History
 Update-ActionButtonsState
 Set-Status ($script:Strings[$script:Lang].StatusReady)
 
+# ── Açılışta otomatik güncelleme denetimi (2 sn sonra, arka planda) ──
+$script:_appUpdBootTmr = New-Object System.Windows.Threading.DispatcherTimer
+$script:_appUpdBootTmr.Interval = [TimeSpan]::FromSeconds(2)
+$script:_appUpdBootTmr.Add_Tick({
+    $script:_appUpdBootTmr.Stop()
+    if (-not $script:UpdateChecked) { Invoke-AppUpdateCheck }
+})
+$script:_appUpdBootTmr.Start()
+
 
 if ($lblDlFolder)      { $lblDlFolder.Text = $script:DownloadFolder; $lblDlFolder.ToolTip = $script:DownloadFolder }
-if ($cmbSettingsLang)  { $cmbSettingsLang.SelectedIndex = if ($script:Lang -eq 'EN') { 0 } else { 1 } }
+if ($cmbSettingsLang)  { $cmbSettingsLang.SelectedIndex = Get-LangComboIndex $script:Lang }
 
 # ── Açılışta tüm ComboBox'ları ayarlardan yükle ─────────────────────────────
 Write-SettingsLog "Açılış: Combo'lar yükleniyor — DefaultArch='$($script:AppSettings.DefaultArch)', DefaultRing='$($script:AppSettings.DefaultRing)', Theme='$($script:CurrentTheme)', Overlay='$($script:AppSettings.BackgroundOverlay)'"
@@ -15434,6 +23366,16 @@ if ($chkAutoInstallAfterDownload) {
 if ($chkShowInstallResultPopup) {
     $chkShowInstallResultPopup.IsChecked = [bool]$script:AppSettings.ShowInstallResultPopup
 }
+if ($chkUpdateChecks) {
+    $chkUpdateChecks.IsChecked = ($script:AppSettings.UpdateChecksEnabled -ne $false)
+}
+if ($chkAutoRepairWinget) {
+    $chkAutoRepairWinget.IsChecked = [bool]$script:AppSettings.AutoRepairWinget
+}
+# Liste / ızgara görünümü — kayıtlı tercihi uygula / Apply saved list/grid view preference
+$script:AppsGridView = ($script:AppSettings -and $script:AppSettings.GridViewMode -eq $true)
+if (Get-Command Set-AppsViewMode -ErrorAction SilentlyContinue) { Set-AppsViewMode -Grid $script:AppsGridView }
+if (Get-Command Update-AppUpdateCardState -ErrorAction SilentlyContinue) { Update-AppUpdateCardState }
 
 # Background overlay — kayıtlı değer uygula / Apply saved overlay state
 if ($script:AppSettings.BackgroundOverlay) {
@@ -15477,7 +23419,7 @@ function Stop-AllBackgroundWork {
     }
 
     # 4) Stop all Winget timers, jobs, runspaces & tracked child PIDs
-    foreach ($tmrName in @('_wSrcTimer','_wingetInitTimer','_wRefTimer','_wBatchTimer','_wBatchSpinTimer','_wInfoTimer','_wUninstTimer')) {
+    foreach ($tmrName in @('_wSrcTimer','_wingetInitTimer','_wRefTimer','_wBatchTimer','_wBatchSpinTimer','_wBatchRefreshTimer','_wInfoTimer','_wUninstTimer','_storeRetryTmr','_appUpdAutoTmr')) {
         $tmr = Get-Variable -Name $tmrName -Scope Script -ValueOnly -ErrorAction SilentlyContinue
         if ($tmr) { try { $tmr.Stop() } catch {}; Set-Variable -Name $tmrName -Scope Script -Value $null }
     }
@@ -15524,6 +23466,7 @@ function Stop-AllBackgroundWork {
 
 # Kapanışta temizle ve kaydet / Cleanup & save on close
 $window.Add_Closing({
+    try { if (Get-Command Save-SelectionStateNow -ErrorAction SilentlyContinue) { Save-SelectionStateNow } } catch {}
     Stop-AllBackgroundWork
 })
 
@@ -15703,6 +23646,32 @@ $window.Add_ContentRendered({
             }
         })
     }
+    if ($cmbSettingsAnim) {
+        $cmbSettingsAnim.Add_SelectionChanged({
+            if ($script:InitInProgress -or $script:SyncingSettings) { return }
+            $sel = $cmbSettingsAnim.SelectedItem
+            if ($sel -and $sel.Tag) {
+                $script:AppSettings.LoadingAnim = [string]$sel.Tag
+                Apply-LoadingAnimStyle
+                Save-AppSettings
+                Show-SettingsFeedback
+            }
+        })
+    }
+    if ($cmbSettingsView) {
+        $cmbSettingsView.Add_SelectionChanged({
+            if ($script:InitInProgress -or $script:SyncingSettings) { return }
+            $sel = $cmbSettingsView.SelectedItem
+            if ($sel -and $sel.Tag) {
+                $wantGrid = ([string]$sel.Tag -eq 'Grid')
+                if ($wantGrid -ne $script:AppsGridView) { Set-AppsViewMode -Grid $wantGrid }
+                else { Save-AppSettings }
+                Show-SettingsFeedback
+            }
+        })
+    }
+    # Kayıtlı yükleme animasyonu stilini uygula
+    try { Apply-LoadingAnimStyle } catch {}
     # Başlangıçta kayıtlı yazı tipi ve ölçeğini uygula
     try {
         $initFont = if ($script:AppSettings -and $script:AppSettings.UiFontFamily) { [string]$script:AppSettings.UiFontFamily } else { 'Segoe UI' }
@@ -15736,6 +23705,9 @@ $window.Add_ContentRendered({
 # ═══════════════════════════════════════════════════════════════════════════════
 $script:WingetExe         = $null
 $script:WingetReady       = $false
+$script:PendingWingetBootstrap   = $false   # App Installer otomatik kurulumu sürüyor
+$script:WingetBootstrapAttempted = $false   # Oturumda bir kez dene
+$script:_wgUpdatesAutoChecked  = $false     # Güncelleme auto-select oturumda 1 kez
 $script:WingetPackages    = New-Object 'System.Collections.ObjectModel.ObservableCollection[WingetItem]'
 $script:WingetAllPackages = @()
 $script:WingetRawUpdates  = @{}    # Id -> AvailableVersion from last scan (for instant unhide)
@@ -15745,9 +23717,20 @@ $script:cancelWinget      = $false
 
 function Get-WingetPalette {
     if ($script:Themes -and $script:CurrentTheme -and $script:Themes.ContainsKey($script:CurrentTheme)) {
-        return $script:Themes[$script:CurrentTheme]
+        $p = $script:Themes[$script:CurrentTheme]
+        return @{
+            WarningBg     = (Get-ThemeResourceHex 'WarningBg' $p.WarningBg)
+            WarningFg     = (Get-ThemeResourceHex 'WarningFg' $p.WarningFg)
+            SuccessBg     = (Get-ThemeResourceHex 'SuccessBg' $p.SuccessBg)
+            SuccessFg     = (Get-ThemeResourceHex 'SuccessFg' $p.SuccessFg)
+            DangerBg      = (Get-ThemeResourceHex 'DangerBg' $p.DangerBg)
+            DangerFg      = (Get-ThemeResourceHex 'DangerFg' $p.DangerFg)
+            MenuHover     = (Get-ThemeResourceHex 'MenuHover' $p.MenuHover)
+            BorderColor   = (Get-ThemeResourceHex 'BorderColor' $p.BorderColor)
+            TextSecondary = (Get-ThemeResourceHex 'TextSecondary' $p.TextSecondary)
+        }
     }
-    return @{ WarningBg='#2E2E35'; WarningFg='#E7E7EB'; SuccessBg='#2A2A30'; SuccessFg='#D4D4DA'; DangerBg='#3A3A42'; DangerFg='#F2F2F4'; BorderColor='#27272A'; TextSecondary='#A1A1AA' }
+    return @{ WarningBg='#2E2E36'; WarningFg='#ECECF0'; SuccessBg='#2A2A32'; SuccessFg='#E0E0E6'; DangerBg='#3A3A42'; DangerFg='#F4F4F6'; MenuHover='#2A2A30'; BorderColor='#2E2E36'; TextSecondary='#B8B8C2' }
 }
 
 function Set-WingetRowBadge {
@@ -15760,7 +23743,7 @@ function Set-WingetRowBadge {
         'Warn'   { $Item.RowStatusBg = $pal.WarningBg;   $Item.RowStatusFg = $pal.WarningFg }
         'Ok'     { $Item.RowStatusBg = $pal.SuccessBg;   $Item.RowStatusFg = $pal.SuccessFg }
         'Fail'   { $Item.RowStatusBg = $pal.DangerBg;    $Item.RowStatusFg = $pal.DangerFg }
-        'Hidden' { $Item.RowStatusBg = $pal.BorderColor; $Item.RowStatusFg = $pal.TextSecondary }
+        'Hidden' { $Item.RowStatusBg = $pal.MenuHover;   $Item.RowStatusFg = $pal.TextSecondary }
     }
 }
 
@@ -15771,7 +23754,9 @@ function Get-WingetIgnoredSet {
             if (-not [string]::IsNullOrWhiteSpace($id)) { [void]$set.Add($id.Trim()) }
         }
     }
-    return (,$set)
+    # HashSet IEnumerable oldugu icin return ile birden cok ogeye ayrilir;
+    # bos liste $null doner ve .Contains cagrilari hata verir. NoEnumerate sart.
+    Write-Output $set -NoEnumerate
 }
 
 function Get-WingetPath {
@@ -15980,7 +23965,8 @@ function Stop-WingetOperation {
         foreach ($tf in @($script:_wRefTmpAll, $script:_wRefTmpUpd, $script:_wRefPidFile)) {
             if ($tf) { try { Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue } catch {} }
         }
-        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Collapsed' }
+        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Visible' }
+        Update-BottomBarVisibility
         if ($pnlWingetLoading) { $pnlWingetLoading.Visibility = 'Collapsed' }
         if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $true }
         if ($cmbWingetSource)  { $cmbWingetSource.IsEnabled  = $true }
@@ -16013,6 +23999,34 @@ function Initialize-WingetTab {
     $script:WingetReady = $true
     if ($lblWingetStatus) { $lblWingetStatus.Text = (T 'WingetChecking') }
     if ($lvWinget) { $lvWinget.ItemsSource = $script:WingetPackages }
+    if ($cardsWinget) {
+        $cardsWinget.ItemsSource = $script:WingetPackages
+        if ($svCardsWinget) {
+            $svCardsWinget.Add_SizeChanged({ Update-CardsColumns $svCardsWinget $cardsWinget 195 })
+            Update-CardsColumns $svCardsWinget $cardsWinget 195
+        }
+        $cardsWinget.Add_PreviewMouseLeftButtonDown({
+            param($s, $e)
+            $cur = $e.OriginalSource
+            while ($cur) {
+                if ($cur -is [System.Windows.Controls.CheckBox] -or $cur -is [System.Windows.Controls.Primitives.ButtonBase]) { return }
+                try { $cur = [System.Windows.Media.VisualTreeHelper]::GetParent($cur) } catch { $cur = $null }
+            }
+            $b = Find-CardBorderAncestor $e.OriginalSource
+            $item = if ($b) { $b.Tag } else { $null }
+            if ($item -is [WingetItem]) { try { $item.IsSelected = -not $item.IsSelected } catch {} }
+            $e.Handled = $true
+        })
+        $cardsWinget.Add_PreviewMouseRightButtonDown({
+            param($s, $e)
+            $b = Find-CardBorderAncestor $e.OriginalSource
+            if (-not $b) { return }
+            $script:CardCtxItemWg = $b.Tag
+            $menu = $lvWinget.ContextMenu
+            if ($menu) { try { $menu.PlacementTarget = $b; $menu.IsOpen = $true } catch {} }
+            $e.Handled = $true
+        })
+    }
 
     # Populate source combo using bool guard (never breaks on empty msstore!)
     if ($cmbWingetSource) {
@@ -16049,6 +24063,13 @@ function Initialize-WingetTab {
         if (-not $wp) {
             $cmd = Get-Command winget -ErrorAction SilentlyContinue
             if ($cmd) { $wp = $cmd.Source }
+        }
+        # Var olan ama bozuk kurulumları da yakala: winget --version çalışmıyorsa yok say
+        if ($wp -and (Test-Path $wp)) {
+            try {
+                $verOut = & $wp --version 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0 -or $verOut -notmatch '\d+\.\d+') { $wp = $null }
+            } catch { $wp = $null }
         }
         return $wp
     })
@@ -16117,6 +24138,28 @@ function Initialize-WingetTab {
                 if ($lblWingetStatus)  { $lblWingetStatus.Text = (T 'WingetNotFound') }
                 if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $false }
                 Update-WingetEmptyOverlay
+                Request-WingetAutoRepair
+
+                # winget yoksa App Installer'ı kendi paket hattımızla otomatik kur (oturumda 1 kez)
+                if (-not $script:WingetBootstrapAttempted -and $btnFetch -and $btnFetch.IsEnabled) {
+                    $script:WingetBootstrapAttempted = $true
+                    $script:PendingWingetBootstrap   = $true
+                    if ($lblWingetStatus) { $lblWingetStatus.Text = (T 'WingetChecking') }
+                    if ($NavList) { $NavList.SelectedIndex = 0 }
+                    $script:SuppressUrlComboSync = $true
+                    $script:ComboSuppressFilter  = $true
+                    try {
+                        $cmbPackage.SelectedIndex = -1
+                        $cmbPackage.Text = 'Microsoft.DesktopAppInstaller'
+                        $txtUrl.Text = ''
+                    } finally {
+                        $script:ComboSuppressFilter  = $false
+                        $script:SuppressUrlComboSync = $false
+                    }
+                    $script:AutoDownloadAfterFetch   = $true
+                    $script:AutoInstallAfterDownload = $true
+                    $btnFetch.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+                }
             }
         }
     })
@@ -16147,6 +24190,7 @@ function Refresh-WingetList {
     if ($pnlWingetEmpty)  { $pnlWingetEmpty.Visibility = 'Collapsed' }
     if ($lblWingetStatus) { $lblWingetStatus.Text = (T 'WingetRunning') }
     if ($progWinget)      { $progWinget.Visibility = 'Visible'; $progWinget.IsIndeterminate = $true }
+    Update-BottomBarVisibility
     if ($pnlWingetLoading) {
         if ($lblWingetLoading)    { $lblWingetLoading.Text    = (T 'WingetRunning') }
         if ($lblWingetLoadingSub) { $lblWingetLoadingSub.Text = (T 'WingetLoadingSub') }
@@ -16210,7 +24254,8 @@ function Refresh-WingetList {
         try { Remove-Job $script:_wRefJob -Force -ErrorAction SilentlyContinue } catch {}
         $script:_wRefJob = $null
 
-        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Collapsed' }
+        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Visible' }
+        Update-BottomBarVisibility
         if ($pnlWingetLoading) { $pnlWingetLoading.Visibility = 'Collapsed' }
         if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $true }
         if ($cmbWingetSource)  { $cmbWingetSource.IsEnabled  = $true }
@@ -16278,6 +24323,25 @@ function Refresh-WingetList {
 
         Build-WingetIconIndex -Force
         $script:WingetAllPackages = $pkgs
+        # Kalıcı seçim geri yükleme: daha önce seçilen paket ID'leri yeniden işaretlenir
+        $savedWgIds = @{}
+        $hasSavedWgSel = ($script:AppSettings -and $script:AppSettings.WingetSelectedIds -and @($script:AppSettings.WingetSelectedIds).Count -gt 0)
+        if ($hasSavedWgSel) {
+            foreach ($si in @($script:AppSettings.WingetSelectedIds)) {
+                if (-not [string]::IsNullOrWhiteSpace($si)) { $savedWgIds[$si.ToLowerInvariant()] = $true }
+            }
+        }
+        if ($savedWgIds.Count -gt 0) {
+            foreach ($wp in $pkgs) {
+                try { $wp.IsSelected = $savedWgIds.ContainsKey("$($wp.Id)".ToLowerInvariant()) } catch {}
+            }
+        } elseif (-not $script:_wgUpdatesAutoChecked) {
+            # Kayıtlı seçim yoksa güncellemesi olan paketleri otomatik işaretle (oturumda 1 kez)
+            $script:_wgUpdatesAutoChecked = $true
+            foreach ($wp in $pkgs) {
+                try { $wp.IsSelected = [bool]$wp.HasUpdate } catch {}
+            }
+        }
         Apply-WingetFilters
 
         $_wgTotal = $pkgs.Count
@@ -16299,6 +24363,7 @@ $script:WingetItemPropChanged = [System.ComponentModel.PropertyChangedEventHandl
     param($s, $e)
     if ($e.PropertyName -eq 'IsSelected' -and -not $script:_suppressWgHeader) {
         Update-WingetSelectionButtons
+        if (Get-Command Update-SavedSelections -ErrorAction SilentlyContinue) { Update-SavedSelections }
     }
 }
 
@@ -16390,6 +24455,19 @@ function Update-WingetCount {
         } catch {}
         $script:_suppressWgHeader = $false
     }
+    if ($chkWingetSelAll -and -not $script:_suppressWgHeader) {
+        $script:_suppressWgHeader = $true
+        try {
+            if ($visible -eq 0 -or $selected -eq 0) {
+                $chkWingetSelAll.IsChecked = $false
+            } elseif ($selected -eq $visible) {
+                $chkWingetSelAll.IsChecked = $true
+            } else {
+                $chkWingetSelAll.IsChecked = $null
+            }
+        } catch {}
+        $script:_suppressWgHeader = $false
+    }
     if (Get-Command Update-SidebarBadges -ErrorAction SilentlyContinue) { Update-SidebarBadges }
 }
 
@@ -16397,7 +24475,7 @@ function Update-WingetSelectionButtons {
     $ignoredSet    = Get-WingetIgnoredSet
     $totalUpdates  = if ($script:WingetAllPackages) { @($script:WingetAllPackages | Where-Object { $_.HasUpdate -and -not $ignoredSet.Contains($_.Id) }).Count } else { 0 }
     $selectedCount = @($script:WingetPackages | Where-Object { $_.IsSelected }).Count
-    $isBusy        = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Contains('winget'))
+    $isBusy        = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
 
     if ($btnWingetUpgrade) {
         if ($selectedCount -gt 0) {
@@ -16508,7 +24586,7 @@ function Resolve-WingetError {
     $map = if ($script:Lang -eq 'TR') { $trMap } else { $enMap }
     if ($map.ContainsKey($Code)) { return $map[$Code] }
     $hex = '0x{0:X8}' -f [uint32]$Code
-    return $(if ($script:Lang -eq 'TR') { "Bilinmeyen hata ($hex)" } else { "Unknown error ($hex)" })
+    return [string]::Format((T 'UnknownErrorHex'), $hex)
 }
 
 function Invoke-WingetBatchOperation {
@@ -16529,6 +24607,7 @@ function Invoke-WingetBatchOperation {
 
     $total = $Packages.Count
     if ($progWinget)       { $progWinget.Visibility = 'Visible'; $progWinget.IsIndeterminate = $false; $progWinget.Value = 0; $progWinget.Maximum = $total }
+    Update-BottomBarVisibility
     if ($lblWingetStatus)  { $lblWingetStatus.Text = [string]::Format((T 'WingetUpdating'), 0, $total) }
     if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $false }
     if ($btnWingetUpgrade) { $btnWingetUpgrade.IsEnabled = $false }
@@ -16593,63 +24672,133 @@ function Invoke-WingetBatchOperation {
                 $psi.UseShellExecute        = $false
                 $psi.CreateNoWindow         = $true
                 $psi.RedirectStandardOutput = $true
-                $psi.RedirectStandardError  = $false
+                $psi.RedirectStandardError  = $true
                 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 
                 $proc = New-Object System.Diagnostics.Process
                 $proc.StartInfo = $psi
 
-                $rxMB = [regex]'(\d+(?:[.,]\d+)?)\s*(KB|MB|GB|B)\s*/\s*(\d+(?:[.,]\d+)?)\s*(KB|MB|GB|B)'
-                $convertToBytes = {
-                    param($num, $unit)
-                    $n = [double]($num -replace ',','.')
-                    switch ($unit.ToUpperInvariant()) {
-                        'B'  { return $n }
-                        'KB' { return $n * 1024 }
-                        'MB' { return $n * 1024 * 1024 }
-                        'GB' { return $n * 1024 * 1024 * 1024 }
-                    }
-                    return 0
-                }
-
                 [void]$proc.Start()
                 try { [System.IO.File]::WriteAllText($PidFile, "$($proc.Id)") } catch {}
+                try { $null = $proc.StandardError.ReadToEndAsync() } catch {}
 
-                $lastWrite = [DateTime]::MinValue
-                $sawProgress = $false
-                while ($true) {
-                    $ln = $proc.StandardOutput.ReadLine()
-                    if ($null -eq $ln) { break }
-                    if (-not $ln) { continue }
+                $script:_wDlUrl    = $null
+                $script:_wDlHead   = $null
+                $script:_wDlTotal  = 0L
+                $script:_wLastRecv = -1L
+                $script:_wWatchOn  = $false
+                $wingetTmp = Join-Path $env:TEMP 'WinGet'
 
-                    if ($ln -match '(?i)Starting package install|Paket kurulumu başlatılıyor|Successfully verified installer hash') {
-                        Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|installing" -f $PkgId) -Encoding UTF8 -Force
-                        continue
+                $sendStage = {
+                    param([string]$Ln)
+                    if (-not $Ln) { return }
+                    if ($Ln -match '^(?i)Downloading\s+(\S+)') {
+                        $u = $Matches[1].Trim().TrimEnd('.')
+                        if ($u -match '^https?://') {
+                            if ($u -ne $script:_wDlUrl) {
+                                $script:_wDlUrl   = $u
+                                $script:_wDlHead  = $null
+                                $script:_wDlTotal = 0L
+                                $script:_wLastRecv = -1L
+                            }
+                            $script:_wWatchOn = $true
+                            Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|downloading" -f $PkgId) -Encoding UTF8 -Force
+                        }
+                        return
                     }
-
-                    $m = $rxMB.Match($ln)
-                    if (-not $m.Success) { continue }
-                    $recvB  = & $convertToBytes $m.Groups[1].Value $m.Groups[2].Value
-                    $totalB = & $convertToBytes $m.Groups[3].Value $m.Groups[4].Value
-                    if ($totalB -le 0) { continue }
-                    $sawProgress = $true
-
-                    $now = [DateTime]::Now
-                    $delta = ($now - $lastWrite).TotalMilliseconds
-                    if ($delta -lt 250 -and $recvB -lt $totalB) { continue }
-                    $lastWrite = $now
-
-                    $pct = [Math]::Min(100, [int](($recvB * 100) / $totalB))
-                    $tickMs = [long]($now.Ticks / 10000)
-                    Add-Content -LiteralPath $OutFile -Value ("PROG:{0}|{1}|{2}|{3}|{4}" -f $PkgId, [long]$recvB, [long]$totalB, $pct, $tickMs) -Encoding UTF8 -Force
-                    if ($recvB -ge $totalB) {
+                    if ($Ln -match '(?i)verified installer hash|installer hash|do.ruland') {
+                        $script:_wWatchOn = $false
+                        Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|verifying" -f $PkgId) -Encoding UTF8 -Force
+                        return
+                    }
+                    if ($Ln -match '(?i)Starting package install|Paket kurulumu|Kurulum ba.lat|installing') {
+                        $script:_wWatchOn = $false
                         Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|installing" -f $PkgId) -Encoding UTF8 -Force
+                        return
+                    }
+                    if ($Ln -match '(?i)Successfully installed|kurulum ba.ar|y.pklendi') {
+                        Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|done" -f $PkgId) -Encoding UTF8 -Force
                     }
                 }
+
+                $charBuf = New-Object char[] 4096
+                $pending = New-Object System.Text.StringBuilder
+                $eof = $false
+                $task = $null
+                try { $task = $proc.StandardOutput.ReadAsync($charBuf, 0, $charBuf.Length) } catch { $task = $null }
+                while (-not $eof) {
+                    if (-not $task) { break }
+                    $gotData = $false
+                    try { $gotData = $task.Wait(400) } catch { break }
+                    if ($gotData) {
+                        $n = 0
+                        try { $n = $task.Result } catch { $n = 0 }
+                        if ($n -gt 0) {
+                            [void]$pending.Append($charBuf, 0, $n)
+                            $text = $pending.ToString()
+                            $nl = $text.IndexOf("`n")
+                            while ($nl -ge 0) {
+                                $ln = $text.Substring(0, $nl).TrimEnd("`r")
+                                [void]$pending.Remove(0, $nl + 1)
+                                $text = $pending.ToString()
+                                $nl = $text.IndexOf("`n")
+                                & $sendStage $ln
+                            }
+                            try { $task = $proc.StandardOutput.ReadAsync($charBuf, 0, $charBuf.Length) } catch { $task = $null }
+                        } else {
+                            $eof = $true
+                        }
+                    }
+
+                    # winget emits no byte-progress when stdout is redirected;
+                    # track the installer file growing under %TEMP%\WinGet instead.
+                    if ($script:_wWatchOn -and $script:_wDlUrl) {
+                        if ($script:_wDlHead -ne $script:_wDlUrl) {
+                            $script:_wDlHead = $script:_wDlUrl
+                            try {
+                                $req = [System.Net.HttpWebRequest]::Create($script:_wDlUrl)
+                                $req.Method = 'HEAD'
+                                $req.Timeout = 8000
+                                $req.AllowAutoRedirect = $true
+                                $req.UserAgent = 'Mozilla/5.0'
+                                $resp = $req.GetResponse()
+                                $cl = $resp.Headers['Content-Length']
+                                try { $resp.Close() } catch {}
+                                if ($cl) { try { $script:_wDlTotal = [long]$cl } catch {} }
+                            } catch {}
+                        }
+                        $best = $null
+                        $cutoff = (Get-Date).AddMinutes(-3)
+                        try {
+                            $dirsToScan = New-Object System.Collections.Generic.List[string]
+                            $dirsToScan.Add($wingetTmp)
+                            foreach ($sd in [System.IO.Directory]::EnumerateDirectories($wingetTmp)) {
+                                if ([System.IO.Path]::GetFileName($sd) -ieq 'cache') { continue }
+                                $dirsToScan.Add($sd)
+                            }
+                            foreach ($sd in $dirsToScan) {
+                                $opt = if ($sd -eq $wingetTmp) { [System.IO.SearchOption]::TopDirectoryOnly } else { [System.IO.SearchOption]::AllDirectories }
+                                foreach ($f in [System.IO.Directory]::EnumerateFiles($sd, '*', $opt)) {
+                                    $fi = $null
+                                    try { $fi = New-Object System.IO.FileInfo($f) } catch { continue }
+                                    if ($fi.Length -le 0) { continue }
+                                    if ($fi.LastWriteTime -lt $cutoff) { continue }
+                                    if (-not $best -or $fi.Length -gt $best.Length) { $best = $fi }
+                                }
+                            }
+                        } catch {}
+                        if ($best -and $best.Length -gt $script:_wLastRecv) {
+                            $script:_wLastRecv = $best.Length
+                            $pct = 0
+                            if ($script:_wDlTotal -gt 0) { $pct = [Math]::Min(100, [int](($script:_wLastRecv * 100) / $script:_wDlTotal)) }
+                            $tickMs = [long]([DateTime]::Now.Ticks / 10000)
+                            Add-Content -LiteralPath $OutFile -Value ("PROG:{0}|{1}|{2}|{3}|{4}" -f $PkgId, [long]$script:_wLastRecv, [long]$script:_wDlTotal, $pct, $tickMs) -Encoding UTF8 -Force
+                        }
+                    }
+                }
+                $rest = $pending.ToString().Trim()
+                if ($rest) { & $sendStage $rest }
                 $proc.WaitForExit()
-                if ($sawProgress) {
-                    Add-Content -LiteralPath $OutFile -Value ("STAGE:{0}|installing" -f $PkgId) -Encoding UTF8 -Force
-                }
                 return $proc.ExitCode
             } catch {
                 return -1
@@ -16687,6 +24836,76 @@ exit `$LASTEXITCODE
             } catch { return -1 }
         }
 
+        # Elevated context'te user-scope paketler (or. FFmpeg Essentials) "installer cannot
+        # run as administrator" ile basarisiz olur. Ayni kullanici adiyla LIMITED scheduled
+        # task uzerinden yetkisiz (unelevated) winget calistirarak tekrar dener.
+        # Returns @{ Cancelled; ExitCode; Output } veya basarisizsa $null.
+        function Invoke-WingetAsUser {
+            param([string[]]$WingetArgs, [string]$CancelFlag, [int]$TimeoutSec = 900)
+            try {
+                $isElev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            } catch { $isElev = $false }
+            if (-not $isElev) { return $null }
+            $guid = [guid]::NewGuid().ToString('N')
+            $outF = Join-Path $env:TEMP "wg_du_out_$guid.txt"
+            $rcF  = Join-Path $env:TEMP "wg_du_rc_$guid.txt"
+            $wps1 = Join-Path $env:TEMP "wg_du_$guid.ps1"
+            $tn   = "MSAM_WingetDelev_$guid"
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            try {
+                $psArgs = ($WingetArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ', '
+                $escWg  = $wgExe -replace "'", "''"
+                $escOut = $outF -replace "'", "''"
+                $escRc  = $rcF -replace "'", "''"
+                $body = @"
+try { `$env:PATH = "`$env:LOCALAPPDATA\Microsoft\WindowsApps;`$env:PATH" } catch {}
+try { `$o = & '$escWg' $psArgs 2>&1 | Out-String } catch { `$o = `$_.Exception.Message }
+try { [System.IO.File]::WriteAllText('$escOut', `$o, (New-Object System.Text.UTF8Encoding `$false)) } catch {}
+try { [System.IO.File]::WriteAllText('$escRc', "`$LASTEXITCODE") } catch {}
+"@
+                [System.IO.File]::WriteAllText($wps1, $body, (New-Object System.Text.UTF8Encoding $true))
+
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName  = 'schtasks.exe'
+                $psi.Arguments = "/Create /TN `"$tn`" /TR `"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$wps1`"`" /SC ONCE /ST 00:00 /RU `"$user`" /RL LIMITED /F"
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $p = [System.Diagnostics.Process]::Start($psi)
+                $p.WaitForExit()
+                if ($p.ExitCode -ne 0) { return $null }
+
+                $psi2 = New-Object System.Diagnostics.ProcessStartInfo
+                $psi2.FileName  = 'schtasks.exe'
+                $psi2.Arguments = "/Run /TN `"$tn`""
+                $psi2.UseShellExecute = $false; $psi2.CreateNoWindow = $true
+                $psi2.RedirectStandardOutput = $true; $psi2.RedirectStandardError = $true
+                $p2 = [System.Diagnostics.Process]::Start($psi2)
+                $p2.WaitForExit()
+                if ($p2.ExitCode -ne 0) { return $null }
+
+                $deadline  = (Get-Date).AddSeconds($TimeoutSec)
+                $cancelled = $false
+                while ((Get-Date) -lt $deadline) {
+                    if ($CancelFlag -and (Test-Path -LiteralPath $CancelFlag)) { $cancelled = $true; break }
+                    if (Test-Path -LiteralPath $rcF) { break }
+                    Start-Sleep -Milliseconds 700
+                }
+                try { & schtasks.exe /End /TN $tn 2>$null | Out-Null } catch {}
+                try { & schtasks.exe /Delete /TN $tn /F 2>$null | Out-Null } catch {}
+                if ($cancelled -or -not (Test-Path -LiteralPath $rcF)) {
+                    return @{ Cancelled = $cancelled; ExitCode = -1; Output = '' }
+                }
+                $rc = -1
+                try { $rc = [int]((Get-Content -LiteralPath $rcF -Raw -ErrorAction Stop).Trim()) } catch {}
+                $outTxt = ''
+                try { $outTxt = [System.IO.File]::ReadAllText($outF) } catch {}
+                return @{ Cancelled = $false; ExitCode = $rc; Output = $outTxt }
+            } catch { return $null }
+            finally {
+                foreach ($f in @($wps1, $outF, $rcF)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }
+            }
+        }
+
         function Confirm-WingetPackageUpgraded {
             param([string]$PkgId, [string]$PkgSrc, [string]$OldVer)
             try {
@@ -16720,6 +24939,8 @@ exit `$LASTEXITCODE
         }
 
         try {
+            $isAdminJob = $false
+            try { $isAdminJob = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch {}
             $pkgLines = @(Get-Content -LiteralPath $tmpIn -Encoding UTF8 -ErrorAction SilentlyContinue)
             foreach ($line in $pkgLines) {
                 if (Test-Cancelled) {
@@ -16765,6 +24986,12 @@ exit `$LASTEXITCODE
                         $exitCode = Invoke-WingetWithProgress -PkgId $pkgId -WingetArgs $overrideArgs -OutFile $tmpOut -PidFile $tmpPid
                     }
 
+                    # Attempt 3b: allUsers unchecked + failed -> machine scope retry (admin only, skip msstore)
+                    if ($exitCode -ne 0 -and $exitCode -ne -1978335189 -and -not $allUsersScope -and $isAdminJob -and $pkgSrc -ine 'msstore') {
+                        $machArgs = @($operation, '--id', $pkgId, '-e', '-h') + $srcArgs + @('--scope', 'machine', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+                        $exitCode = Invoke-WingetWithProgress -PkgId $pkgId -WingetArgs $machArgs -OutFile $tmpOut -PidFile $tmpPid
+                    }
+
                     if (Test-Cancelled) {
                         Add-Content -LiteralPath $tmpOut -Value 'CANCELLED' -Encoding UTF8 -Force
                         break
@@ -16773,6 +25000,24 @@ exit `$LASTEXITCODE
                     # Attempt 4: Hash mismatch -> non-admin retry (no settings.json overwrite)
                     if ($exitCode -eq -1978335215 -or $exitCode -eq -1978335187) {
                         $exitCode = Invoke-WingetNonAdmin -PkgId $pkgId -PkgSrc $pkgSrc -Op $operation -PidFile $tmpPid
+                    }
+
+                    # Attempt 5: elevated context + failure -> unelevated retry as interactive user
+                    # (user-scope installers fail with "cannot run as administrator" when elevated;
+                    #  scope args dropped so winget picks the default/user scope)
+                    if ($isAdminJob -and $exitCode -ne 0 -and $exitCode -ne -1978335189) {
+                        $userArgs = @($operation, '--id', $pkgId, '-e', '-h') + $srcArgs + @('--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+                        $delev = Invoke-WingetAsUser -WingetArgs $userArgs -CancelFlag $tmpCancel
+                        if ($delev) {
+                            if ($delev.Cancelled) {
+                                Add-Content -LiteralPath $tmpOut -Value 'CANCELLED' -Encoding UTF8 -Force
+                                break
+                            }
+                            $exitCode = $delev.ExitCode
+                            if ($exitCode -eq 0) {
+                                Add-Content -LiteralPath $tmpOut -Value ("STAGE:{0}|done" -f $pkgId) -Encoding UTF8 -Force
+                            }
+                        }
                     }
 
                     if (Test-Cancelled) {
@@ -16785,6 +25030,11 @@ exit `$LASTEXITCODE
                     if ($success) {
                         $verInfo = Confirm-WingetPackageUpgraded -PkgId $pkgId -PkgSrc $pkgSrc -OldVer $oldVer
                         $newVer  = $verInfo.NewVer
+                        # exit 0 ama sürüm değişmediyse sessiz başarı sayma
+                        if ($exitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($oldVer) -and
+                            -not [string]::IsNullOrWhiteSpace($newVer) -and $newVer -eq $oldVer) {
+                            $success = $false; $exitCode = -9999; $newVer = ''
+                        }
                     }
 
                     # Append per-package RESULT line live (NEVER overwrite $tmpOut in finally!)
@@ -16828,6 +25078,7 @@ exit `$LASTEXITCODE
                     $rxStage = "^STAGE:$escId\|"
                     $lastProgIdx  = -1
                     $lastStageIdx = -1
+                    $stageVal     = ''
                     $progLines = [System.Collections.Generic.List[string]]::new()
                     for ($li = 0; $li -lt $content.Count; $li++) {
                         if ($content[$li] -match $rxProg) {
@@ -16835,15 +25086,23 @@ exit `$LASTEXITCODE
                             $lastProgIdx = $li
                         } elseif ($content[$li] -match $rxStage) {
                             $lastStageIdx = $li
+                            $stageVal = ($content[$li] -replace "^STAGE:$escId\|", '').Trim()
                         }
                     }
 
-                    # Check STAGE before PROG when STAGE arrived at/after last PROG so "Installing..." displays properly!
-                    if ($lastStageIdx -gt $lastProgIdx -and $content[$lastStageIdx] -match 'installing') {
+                    $stageTxt = switch ($stageVal) {
+                        'downloading' { [string](T 'WingetDownloading') }
+                        'verifying'   { [string](T 'WingetVerifying') }
+                        'installing'  { [string](T 'WingetInstalling') }
+                        default       { '' }
+                    }
+
+                    # STAGE newer than last PROG and past the download phase -> show stage text
+                    if ($lastStageIdx -gt $lastProgIdx -and $stageVal -in @('verifying', 'installing', 'done')) {
                         foreach ($cur in @($script:WingetPackages | Where-Object { $_.Id -ieq $script:_wBatchActiveId })) {
                             $cur.StatusText = '⚙'
                         }
-                        $progDetail = (T 'WingetInstalling')
+                        $progDetail = $stageTxt
                     } elseif ($progLines.Count -gt 0) {
                         $lastProg = $progLines[$progLines.Count - 1]
                         $parts = ($lastProg -replace '^PROG:[^|]+\|','') -split '\|'
@@ -16877,28 +25136,36 @@ exit `$LASTEXITCODE
                                 }
                             }
 
-                            $unit    = if ($totalB -ge 1GB) { 'GB' } else { 'MB' }
-                            $div     = if ($unit -eq 'GB') { 1GB } else { 1MB }
+                            $sizeRef = if ($totalB -gt 0) { $totalB } else { $recvB }
+                            $unit    = if ($sizeRef -ge 1GB) { 'GB' } elseif ($sizeRef -ge 1MB) { 'MB' } else { 'KB' }
+                            $div     = if ($unit -eq 'GB') { 1GB } elseif ($unit -eq 'MB') { 1MB } else { 1KB }
                             $recvN   = [math]::Round($recvB  / $div, 1)
                             $totalN  = [math]::Round($totalB / $div, 1)
                             $spdMBps = [math]::Round($speedBps / 1MB, 1)
-                            $minU    = if ($script:Lang -eq 'TR') { 'dk' } else { 'm' }
-                            $secU    = if ($script:Lang -eq 'TR') { 'sn' } else { 's' }
-                            $spdU    = if ($script:Lang -eq 'TR') { 'MB/sn' } else { 'MB/s' }
-                            $etaTxt  = if ($etaSec -lt 0) {
-                                '—'
-                            } elseif ($etaSec -ge 60) {
-                                "{0}$minU {1}$secU" -f ([int]($etaSec / 60)), ($etaSec % 60)
-                            } else {
-                                "{0}$secU" -f $etaSec
-                            }
+                            $minU    = (T 'UnitMinuteShort')
+                            $secU    = (T 'UnitSecondShort')
+                            $spdU    = (T 'UnitSpeedMB')
                             $spdTxt = if ($speedBps -gt 0) { "{0} $spdU" -f $spdMBps } else { "— $spdU" }
-                            $progDetail = "{0:N1}/{1:N1} {2} · {3}% · {4} · ETA {5}" -f $recvN, $totalN, $unit, $pct, $spdTxt, $etaTxt
 
-                            foreach ($cur in @($script:WingetPackages | Where-Object { $_.Id -ieq $script:_wBatchActiveId })) {
-                                $cur.StatusText = "{0}%" -f $pct
+                            if ($totalB -gt 0) {
+                                $etaTxt = if ($etaSec -lt 0) {
+                                    '—'
+                                } elseif ($etaSec -ge 60) {
+                                    "{0}$minU {1}$secU" -f ([int]($etaSec / 60)), ($etaSec % 60)
+                                } else {
+                                    "{0}$secU" -f $etaSec
+                                }
+                                $progDetail = "{0:N1}/{1:N1} {2} · {3}% · {4} · ETA {5}" -f $recvN, $totalN, $unit, $pct, $spdTxt, $etaTxt
+                                foreach ($cur in @($script:WingetPackages | Where-Object { $_.Id -ieq $script:_wBatchActiveId })) {
+                                    $cur.StatusText = "{0}%" -f $pct
+                                }
+                            } else {
+                                $progDetail = "{0:N1} {1} · {2}" -f $recvN, $unit, $spdTxt
                             }
+                            if ($stageTxt) { $progDetail = "$stageTxt — $progDetail" }
                         }
+                    } elseif ($stageTxt) {
+                        $progDetail = $stageTxt
                     }
                 }
 
@@ -16988,14 +25255,11 @@ exit `$LASTEXITCODE
             try { Remove-Item -LiteralPath $script:_wBatchTmpOut -Force -ErrorAction SilentlyContinue } catch {}
         }
 
-        if ($progWinget) { $progWinget.Visibility = 'Collapsed' }
+        if ($progWinget) { $progWinget.Visibility = 'Visible' }
+        Update-BottomBarVisibility
         if ($lblWingetStatus) {
             if ($wasCancelled) {
-                $lblWingetStatus.Text = if ($script:Lang -eq 'TR') {
-                    if ($ok -gt 0) { "İptal edildi. $ok paket güncellendi." } else { 'Güncelleme iptal edildi.' }
-                } else {
-                    if ($ok -gt 0) { "Cancelled. $ok package(s) updated." } else { 'Update cancelled.' }
-                }
+                $lblWingetStatus.Text = if ($ok -gt 0) { [string]::Format((T 'WingetBatchCancelledSome'), $ok) } else { (T 'WingetBatchCancelled') }
             } elseif ($fail -gt 0) {
                 if ($hashFails -gt 0 -and $hashFails -eq $fail) {
                     $lblWingetStatus.Text = (T 'WingetHashFailHint')
@@ -17008,6 +25272,18 @@ exit `$LASTEXITCODE
         }
         Update-WingetSelectionButtons
         if ($lvWinget) { $lvWinget.Items.Refresh() }
+
+        # Auto-refresh the package list shortly after the batch finishes so
+        # updated versions/badges reflect the new winget state.
+        if ($script:_wBatchRefreshTimer) { try { $script:_wBatchRefreshTimer.Stop() } catch {} }
+        $script:_wBatchRefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:_wBatchRefreshTimer.Interval = [TimeSpan]::FromSeconds(2)
+        $script:_wBatchRefreshTimer.Add_Tick({
+            $script:_wBatchRefreshTimer.Stop()
+            $script:_wBatchRefreshTimer = $null
+            try { Refresh-WingetList } catch {}
+        })
+        $script:_wBatchRefreshTimer.Start()
     })
     $script:_wBatchTimer.Start()
 }
@@ -17034,6 +25310,7 @@ function Invoke-WingetUninstallPackage {
     if ($cmbWingetSource)  { $cmbWingetSource.IsEnabled  = $false }
     if ($btnWingetMore)    { $btnWingetMore.IsEnabled    = $false }
     if ($progWinget)       { $progWinget.Visibility = 'Visible'; $progWinget.IsIndeterminate = $true }
+    Update-BottomBarVisibility
     if ($lblWingetStatus)  { $lblWingetStatus.Text = ((T 'WingetUninstalling') -f $Pkg.Name) }
     $Pkg.IsUpdating = $true
 
@@ -17049,6 +25326,62 @@ function Invoke-WingetUninstallPackage {
 
     $script:_wUninstJob = Start-Job -ScriptBlock {
         param($wgExe, $pkgId, $allUsersScope, $pidFile)
+
+        # Elevated context'te user-scope paketler basarisiz olabilir; ayni kullanici
+        # adiyla LIMITED scheduled task uzerinden yetkisiz winget ile tekrar dener.
+        function Invoke-UninstallAsUser {
+            param([string[]]$WingetArgs, [int]$TimeoutSec = 900)
+            try {
+                $isElev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            } catch { $isElev = $false }
+            if (-not $isElev) { return $null }
+            $guid = [guid]::NewGuid().ToString('N')
+            $outF = Join-Path $env:TEMP "wg_uu_out_$guid.txt"
+            $rcF  = Join-Path $env:TEMP "wg_uu_rc_$guid.txt"
+            $wps1 = Join-Path $env:TEMP "wg_uu_$guid.ps1"
+            $tn   = "MSAM_WingetDelev_$guid"
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            try {
+                $psArgs = ($WingetArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ', '
+                $escWg  = $wgExe -replace "'", "''"
+                $escOut = $outF -replace "'", "''"
+                $escRc  = $rcF -replace "'", "''"
+                $body = @"
+try { `$env:PATH = "`$env:LOCALAPPDATA\Microsoft\WindowsApps;`$env:PATH" } catch {}
+try { `$o = & '$escWg' $psArgs 2>&1 | Out-String } catch { `$o = `$_.Exception.Message }
+try { [System.IO.File]::WriteAllText('$escOut', `$o, (New-Object System.Text.UTF8Encoding `$false)) } catch {}
+try { [System.IO.File]::WriteAllText('$escRc', "`$LASTEXITCODE") } catch {}
+"@
+                [System.IO.File]::WriteAllText($wps1, $body, (New-Object System.Text.UTF8Encoding $true))
+                $trArg = "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$wps1`""
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = 'schtasks.exe'
+                $psi.Arguments = "/Create /TN `"$tn`" /TR `"$trArg`" /SC ONCE /ST 00:00 /RU `"$user`" /RL LIMITED /F"
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
+                if ($p.ExitCode -ne 0) { return $null }
+                $psi2 = New-Object System.Diagnostics.ProcessStartInfo
+                $psi2.FileName = 'schtasks.exe'
+                $psi2.Arguments = "/Run /TN `"$tn`""
+                $psi2.UseShellExecute = $false; $psi2.CreateNoWindow = $true
+                $psi2.RedirectStandardOutput = $true; $psi2.RedirectStandardError = $true
+                $p2 = [System.Diagnostics.Process]::Start($psi2); $p2.WaitForExit()
+                if ($p2.ExitCode -ne 0) { return $null }
+                $deadline = (Get-Date).AddSeconds($TimeoutSec)
+                while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $rcF)) { Start-Sleep -Milliseconds 700 }
+                try { & schtasks.exe /End /TN $tn 2>$null | Out-Null } catch {}
+                try { & schtasks.exe /Delete /TN $tn /F 2>$null | Out-Null } catch {}
+                if (-not (Test-Path -LiteralPath $rcF)) { return $null }
+                $rc = -1
+                try { $rc = [int]((Get-Content -LiteralPath $rcF -Raw -ErrorAction Stop).Trim()) } catch {}
+                return $rc
+            } catch { return $null }
+            finally {
+                foreach ($f in @($wps1, $outF, $rcF)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }
+            }
+        }
+
         try {
             $scopePart = if ($allUsersScope) { '--scope machine ' } else { '' }
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -17065,7 +25398,13 @@ function Invoke-WingetUninstallPackage {
             try { [System.IO.File]::WriteAllText($pidFile, "$($p.Id)") } catch {}
             $null = $p.StandardOutput.ReadToEnd()
             $p.WaitForExit()
-            return $p.ExitCode
+            $ec = $p.ExitCode
+            if ($ec -ne 0) {
+                $uArgs = @('uninstall', '--id', $pkgId, '-e', '-h', '--accept-source-agreements', '--disable-interactivity')
+                $ec2 = Invoke-UninstallAsUser -WingetArgs $uArgs
+                if ($null -ne $ec2) { $ec = $ec2 }
+            }
+            return $ec
         } catch { return -1 }
     } -ArgumentList $script:WingetExe, $Pkg.Id, $allUsersScope, $tmpPid
 
@@ -17088,7 +25427,8 @@ function Invoke-WingetUninstallPackage {
         $script:_wUninstTarget = $null
         if ($target) { $target.IsUpdating = $false; $target.StatusText = '' }
 
-        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Collapsed' }
+        if ($progWinget)       { $progWinget.IsIndeterminate = $false; $progWinget.Visibility = 'Visible' }
+        Update-BottomBarVisibility
         if ($btnWingetRefresh) { $btnWingetRefresh.IsEnabled = $true }
         if ($cmbWingetSource)  { $cmbWingetSource.IsEnabled  = $true }
         if ($btnWingetMore)    { $btnWingetMore.IsEnabled    = $true }
@@ -17302,6 +25642,21 @@ if ($chkWingetAllUsers) {
     })
 }
 
+# Kart görünümü "All" seçim kutusu — başlık checkbox'ı ile aynı mantık
+if ($chkWingetSelAll) {
+    $chkWingetSelAll.Add_Click({
+        if ($script:_suppressWgHeader) { return }
+        $script:_suppressWgHeader = $true
+        try {
+            $isChecked = ($chkWingetSelAll.IsChecked -eq $true)
+            foreach ($pkg in $script:WingetPackages) { $pkg.IsSelected = $isChecked }
+        } finally {
+            $script:_suppressWgHeader = $false
+        }
+        Update-WingetSelectionButtons
+    })
+}
+
 # Single direct header checkbox binding (no duplicate Add_Loaded handlers, no O(N^2) flicker!)
 if ($chkWingetHeader) {
     $chkWingetHeader.Add_Click({
@@ -17335,6 +25690,10 @@ if ($lvWinget) {
     })
 }
 
+if ($btnWingetViewToggle) {
+    $btnWingetViewToggle.Add_Click({ Set-AppsViewMode -Grid (-not $script:AppsGridView) })
+}
+
 if ($btnWingetUpgrade) {
     $btnWingetUpgrade.Add_Click({
         $ignoredSet = Get-WingetIgnoredSet
@@ -17362,9 +25721,9 @@ if ($btnWingetUpgrade) {
 # ── Winget Context Menu ──────────────────────────────────────────────────────
 if ($lvWinget -and $lvWinget.ContextMenu) {
     $lvWinget.ContextMenu.Add_Opened({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if (-not $item) { $lvWinget.ContextMenu.IsOpen = $false; return }
-        $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Contains('winget'))
+        $isBusy = [bool]($script:ActiveOpKeys -and $script:ActiveOpKeys.Count -gt 0)
         $ignoredSet = Get-WingetIgnoredSet
         $isIgnored  = $ignoredSet.Contains($item.Id)
 
@@ -17382,7 +25741,7 @@ if ($lvWinget -and $lvWinget.ContextMenu) {
 
 if ($ctxWingetUpgradeOne) {
     $ctxWingetUpgradeOne.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item -and $item.HasUpdate) {
             Invoke-WingetBatchOperation -Operation 'upgrade' -Packages @($item)
         }
@@ -17390,19 +25749,19 @@ if ($ctxWingetUpgradeOne) {
 }
 if ($ctxWingetUninstall) {
     $ctxWingetUninstall.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item) { Invoke-WingetUninstallPackage -Pkg $item }
     })
 }
 if ($ctxWingetInfo) {
     $ctxWingetInfo.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item) { Show-WingetPackageInfo -Pkg $item }
     })
 }
 if ($ctxWingetCopyId) {
     $ctxWingetCopyId.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item -and $item.Id) {
             try {
                 [System.Windows.Clipboard]::SetText($item.Id)
@@ -17415,7 +25774,7 @@ if ($ctxWingetCopyId) {
 }
 if ($ctxWingetCopyName) {
     $ctxWingetCopyName.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item -and $item.Name) {
             try {
                 [System.Windows.Clipboard]::SetText($item.Name)
@@ -17428,7 +25787,7 @@ if ($ctxWingetCopyName) {
 }
 if ($ctxWingetCopyVer) {
     $ctxWingetCopyVer.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item -and $item.InstalledVersion) {
             try {
                 [System.Windows.Clipboard]::SetText($item.InstalledVersion)
@@ -17441,7 +25800,7 @@ if ($ctxWingetCopyVer) {
 }
 if ($ctxWingetCopyCmd) {
     $ctxWingetCopyCmd.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if ($item -and $item.Id) {
             $cmd = "winget upgrade --id `"$($item.Id)`" -e"
             try {
@@ -17455,7 +25814,7 @@ if ($ctxWingetCopyCmd) {
 }
 if ($ctxWingetHide) {
     $ctxWingetHide.Add_Click({
-        $item = $lvWinget.SelectedItem
+        $item = Get-WingetCtxTarget
         if (-not $item -or [string]::IsNullOrWhiteSpace($item.Id)) { return }
         if (-not $script:AppSettings.WingetIgnoredUpdates) { $script:AppSettings.WingetIgnoredUpdates = @() }
         $ignoredSet = Get-WingetIgnoredSet
@@ -17474,5 +25833,53 @@ if ($ctxWingetHide) {
         }
     })
 }
+
+# Açılışta otomatik güncelleme denetimi — UI oturduktan 3 sn sonra başlar;
+# güncelleme bulunursa kullanıcıya sorulur.
+# / Auto update check on startup — begins 3s after UI settles; asks the user if found.
+$script:_appUpdAutoTmr = New-Object System.Windows.Threading.DispatcherTimer
+$script:_appUpdAutoTmr.Interval = [TimeSpan]::FromSeconds(3)
+$script:_appUpdAutoTmr.Add_Tick({
+    $script:_appUpdAutoTmr.Stop()
+    $script:_appUpdAutoTmr = $null
+    if ($script:AppSettings -and $script:AppSettings.UpdateChecksEnabled -eq $false) { return }
+    $script:_appUpdAutoPrompt = $true
+    try { Invoke-AppUpdateCheck } catch {}
+})
+$script:_appUpdAutoTmr.Start()
+
+# Izgara görünümü kayıtlıysa kayıtlı ölçülmüş pencere boyutunu doğrudan uygula —
+# kart sekmesine ilk geçişteki boyut sıçramasını ortadan kaldırır.
+if ($script:AppsGridView -and $script:AppSettings) {
+    $gw = 0.0; $gh = 0.0
+    try { $gw = [double]$script:AppSettings.GridWindowWidth }  catch {}
+    try { $gh = [double]$script:AppSettings.GridWindowHeight } catch {}
+    if ($gw -gt 100) { $window.Width  = [Math]::Max($window.MinWidth,  $gw) }
+    if ($gh -gt 100) { $window.Height = [Math]::Max($window.MinHeight, $gh) }
+}
+
+# Izgara görünümü kayıtlıysa pencereyi 3x3 karta göre boyutlandır (kartlar
+# yüklenene kadar kısa aralıklarla tekrar dener).
+if ($script:AppsGridView) {
+    $script:_gridSizeTmr = New-Object System.Windows.Threading.DispatcherTimer
+    $script:_gridSizeTmr.Interval = [TimeSpan]::FromMilliseconds(700)
+    $script:_gridSizeTmr.Add_Tick({
+        try { Resize-WindowForGridCards } catch {}
+        if ($script:_gridWExact -and ($script:_gridHDoneTabs[1] -or $script:_gridHDoneTabs[2])) { try { $script:_gridSizeTmr.Stop() } catch {}; $script:_gridSizeTmr = $null }
+    })
+    $script:_gridSizeTmr.Start()
+}
+
+# Kayıtlı yazı tipi ve boyutunu pencere GÖSTERİLMEDEN uygula.
+# Önceden yalnızca ContentRendered'da uygulanıyordu: pencere önce Normal boyutla çiziliyor,
+# ardından Small/Large/XLarge'a geçerken göze batan bir sıçrama oluyordu.
+# ContentRendered'daki çağrı, açılışta ağaca sonradan eklenen öğeler için yerinde kalıyor;
+# mevcut öğelerin temel boyutları önbellekte olduğundan aynı değeri yazar, görünür değişiklik olmaz.
+try {
+    $preFont = if ($script:AppSettings -and $script:AppSettings.UiFontFamily) { [string]$script:AppSettings.UiFontFamily } else { 'Segoe UI' }
+    $preSize = if ($script:AppSettings -and $script:AppSettings.UiFontSize)   { [string]$script:AppSettings.UiFontSize }   else { 'Normal' }
+    Set-AppTypography -FontName $preFont -SizePreset $preSize
+    Write-SettingsLog "Açılış öncesi tipografi uygulandı: $preFont / $preSize"
+} catch {}
 
 $null = $window.ShowDialog()
